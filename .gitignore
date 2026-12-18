@@ -1,0 +1,5 @@
+# Test artifacts and local environments
+__pycache__/
+*.pyc
+.venv/
+.coverage
