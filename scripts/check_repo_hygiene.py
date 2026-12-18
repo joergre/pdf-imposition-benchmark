@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Block private infrastructure, credentials and bulky/binary assets in Git.
 
-Default mode inspects the complete staged blob for every added/changed path.
-``--all`` inspects every tracked blob and is intended for final verification.
+Default and ``--all`` modes inspect every tracked blob for final verification.
+``--staged`` inspects the complete staged blob for every added/changed path.
 Only public, textual benchmark metadata belongs in this repository.
 """
 from __future__ import annotations
@@ -19,6 +19,8 @@ PRIVATE_TERMS = (
     "meder" + ".reuter",
     "meder" + "-vps",
     "bs" + "nextgen",
+    "z" + "2mini",
+    "proxmox" + "1",
     "/srv/meder" + "-",
     "/home/" + "joerg",
 )
@@ -28,6 +30,7 @@ PRIVATE_IP = re.compile(
 )
 SECRET = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"sk-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|"
     r"-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----)",
     re.IGNORECASE,
 )
@@ -77,10 +80,12 @@ def blob_bytes(path: str, staged: bool) -> bytes:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--all", action="store_true", help="check all tracked files instead of the index")
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--all", action="store_true", help="check all tracked files (default)")
+    mode.add_argument("--staged", action="store_true", help="check only added/changed paths in the index")
     args = parser.parse_args()
-    paths = tracked_paths() if args.all else staged_paths()
+    paths = staged_paths() if args.staged else tracked_paths()
     findings: list[str] = []
     for path in paths:
         try:
