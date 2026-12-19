@@ -25,6 +25,7 @@ from urllib import error, request
 import zlib
 
 PROMPT = "Read the four quadrant labels. Reply with exactly: Q1 Q2 Q3 Q4"
+LOCAL_MAX_TOKENS = 512
 PRIVATE_IP = re.compile(r"(?<!\d)(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?!\d)")
 SECRET_KEYS = {"api_key", "access_token", "refresh_token", "agent_key", "authorization", "token"}
 PROVIDER_MODELS = {
@@ -175,15 +176,15 @@ def model_listing(provider: str, base: str, token: str, timeout: float, secrets:
         return {"status": "failed", "error": safe_excerpt(type(exc).__name__ + ": " + str(exc), secrets)}
 
 
-def infer_openai(base: str, token: str, model: str, image64: str, timeout: float, secrets: list[str], extra_headers: dict[str, str] | None = None) -> dict[str, Any]:
-    payload = {"model": model, "max_tokens": 128, "messages": [{"role": "user", "content": [{"type": "text", "text": PROMPT}, {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image64}}]}]}
+def infer_openai(base: str, token: str, model: str, image64: str, timeout: float, secrets: list[str], extra_headers: dict[str, str] | None = None, max_tokens: int = 128) -> dict[str, Any]:
+    payload = {"model": model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": [{"type": "text", "text": PROMPT}, {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image64}}]}]}
     headers = {"Authorization": "Bearer " + token, **(extra_headers or {})}
     try:
         status, data, elapsed = http_json("POST", base.rstrip("/") + "/chat/completions", headers, payload, timeout, secrets)
         text = response_text(data, "openai") if status == 200 else ""
-        return {"http_status": status, "elapsed_seconds": round(elapsed, 3), "response": safe_excerpt(text, secrets), "semantic_pass": semantic_pass(text), "error": None if status == 200 else safe_excerpt(data, secrets)}
+        return {"http_status": status, "elapsed_seconds": round(elapsed, 3), "max_tokens": max_tokens, "response": safe_excerpt(text, secrets), "semantic_pass": semantic_pass(text), "error": None if status == 200 else safe_excerpt(data, secrets)}
     except Exception as exc:
-        return {"http_status": None, "semantic_pass": False, "error": safe_excerpt(type(exc).__name__ + ": " + str(exc), secrets)}
+        return {"http_status": None, "max_tokens": max_tokens, "semantic_pass": False, "error": safe_excerpt(type(exc).__name__ + ": " + str(exc), secrets)}
 
 
 def infer_anthropic(base: str, token: str, model: str, image64: str, timeout: float, secrets: list[str]) -> dict[str, Any]:
@@ -295,7 +296,42 @@ def run_providers(auth: dict[str, Any], env: dict[str, str], config: dict[str, A
     return results
 
 
-def run_local(auth: dict[str, Any], config: dict[str, Any], image64: str, timeout: float) -> dict[str, Any]:
+ENV_PLACEHOLDER = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+
+
+def resolve_secret(value: str, env: dict[str, str]) -> str:
+    """Expand a bare ``${NAME}`` provider placeholder against the loaded environment.
+
+    Hermes provider blocks store the credential as a placeholder. Sending the
+    literal placeholder string as the bearer token produces HTTP 401; resolving
+    it here keeps the credential out of the repository and out of argv.
+    """
+    match = ENV_PLACEHOLDER.match(value.strip())
+    if not match:
+        return value
+    return env.get(match.group(1), "")
+
+
+def served_model_id(base: str, token: str, timeout: float, secrets: list[str], fallback: str) -> str:
+    """Read-only ``/v1/models`` lookup for the identifier the endpoint accepts.
+
+    A basename-only identifier is answered with HTTP 200 and an empty message,
+    so the served id is used verbatim.
+    """
+    try:
+        status, data, _ = http_json("GET", base.rstrip("/") + "/models",
+                                    {"Authorization": "Bearer " + token}, None, timeout, secrets)
+        if status == 200 and isinstance(data, dict):
+            ids = [str(x.get("id")) for x in data.get("data", []) if x.get("id")]
+            if ids:
+                return ids[0]
+    except Exception:
+        pass
+    return fallback
+
+
+def run_local(auth: dict[str, Any], env: dict[str, str], config: dict[str, Any],
+              image64: str, timeout: float) -> dict[str, Any]:
     candidates = []
     for name, value in config.get("providers", {}).items():
         if isinstance(value, dict) and "qwen4-35b-a3b" in str(value.get("default_model", "")).lower():
@@ -303,19 +339,34 @@ def run_local(auth: dict[str, Any], config: dict[str, Any], image64: str, timeou
     if not candidates:
         return {"credential_loaded": False, "tests": {}, "error": "No configured local Qwen4 endpoint found"}
     _, value = candidates[0]
-    base, token = str(value.get("api", "")), str(value.get("api_key", ""))
-    # The pooled vision credential is authoritative when Hermes has rotated the key.
-    local_pools = [(name, entries) for name, entries in auth.get("credential_pool", {}).items() if "qwen4-35b-a3b" in name.lower() and entries]
-    local_pools.sort(key=lambda item: "vision" not in item[0].lower())
-    for _pool_name, entries in local_pools:
-        token = str(entries[0].get("access_token") or entries[0].get("api_key") or token)
-        if token:
-            break
+    override_base = os.environ.get("PREFLIGHT_LOCAL_API_BASE", "").strip()
+    override_token = os.environ.get("PREFLIGHT_LOCAL_API_KEY", "").strip()
+    override_model = os.environ.get("PREFLIGHT_LOCAL_MODEL", "").strip()
+    base = override_base or str(value.get("api", ""))
+    token = override_token or resolve_secret(str(value.get("api_key", "")), env)
+    if not override_token:
+        # The pooled vision credential is authoritative when Hermes has rotated the key.
+        local_pools = [(name, entries) for name, entries in auth.get("credential_pool", {}).items()
+                       if "qwen4-35b-a3b" in name.lower() and entries]
+        local_pools.sort(key=lambda item: "vision" not in item[0].lower())
+        for _pool_name, entries in local_pools:
+            pooled = str(entries[0].get("access_token") or entries[0].get("api_key") or "")
+            if pooled:
+                token = pooled
+                break
     secrets = [token, base]
-    model = Path(str(value.get("default_model", "Qwen4-35B-A3B"))).name
-    result = {"credential_loaded": bool(base and token), "configured_model_file": model, "tests": {}}
+    configured = override_model or str(value.get("default_model", "Qwen4-35B-A3B"))
+    model = served_model_id(base, token, timeout, secrets, configured) if base and token else configured
+    result = {"credential_loaded": bool(base and token),
+              "configured_model_file": Path(configured).name,
+              "requested_model_file": Path(model).name,
+              "model_id_source": "served_listing" if model != configured else "configuration",
+              "tests": {}}
     if base and token:
-        result["tests"]["Qwen4-35B-A3B"] = infer_openai(base, token, model, image64, timeout, secrets)
+        # This build emits reasoning tokens before the answer; a 128-token
+        # budget can truncate the answer to an empty string with HTTP 200.
+        result["tests"]["Qwen4-35B-A3B"] = infer_openai(base, token, model, image64, timeout, secrets,
+                                                        max_tokens=LOCAL_MAX_TOKENS)
     return result
 
 
@@ -325,10 +376,13 @@ def markdown_report(data: dict[str, Any]) -> str:
     for key in ("scantailor_cli_available", "pdfcropmargins_available", "unpaper_available", "service_active", "mmproj_active"):
         lines.append(f"- {key}: `{remote.get(key)}`")
     lines += ["", "## Provider image-input smoke tests", "", "| Provider | Model | HTTP | Labels Q1..Q4 | Result |", "|---|---|---:|---|---|"]
-    for provider, result in data.get("providers", {}).items():
-        for model, test in result.get("tests", {}).items():
-            passed = test.get("http_status") == 200 and test.get("semantic_pass") is True
-            lines.append(f"| {provider} | `{model}` | {test.get('http_status')} | {test.get('semantic_pass')} | {'PASS' if passed else 'FAIL'} |")
+    rows = [(provider, model, test) for provider, result in data.get("providers", {}).items()
+            for model, test in result.get("tests", {}).items()]
+    rows += [("local-workstation", model, test)
+             for model, test in data.get("local_model", {}).get("tests", {}).items()]
+    for provider, model, test in rows:
+        passed = test.get("http_status") == 200 and test.get("semantic_pass") is True
+        lines.append(f"| {provider} | `{model}` | {test.get('http_status')} | {test.get('semantic_pass')} | {'PASS' if passed else 'FAIL'} |")
     lines += ["", "Machine-readable details, model listings and sanitized errors are in the companion JSON output.", ""]
     return "\n".join(lines)
 
@@ -353,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="pdf-preflight-", dir=scratch) as tmp:
         image64 = make_quadrant_png(Path(tmp) / "quadrants.png")
         auth, env, config = load_hermes()
-        data: dict[str, Any] = {"schema_version": 1, "generated_at": utc_now(), "host_label": "local-workstation", "image": {"width": 400, "height": 400, "format": "PNG", "sha256": __import__("hashlib").sha256(base64.b64decode(image64)).hexdigest()}, "remote": remote_discovery(args.remote_host, args.timeout) if args.remote_host else {"status": "skipped"}, "local_model": {} if args.skip_local else run_local(auth, config, image64, args.timeout), "providers": run_providers(auth, env, config, selected, image64, args.timeout)}
+        data: dict[str, Any] = {"schema_version": 1, "generated_at": utc_now(), "host_label": "local-workstation", "image": {"width": 400, "height": 400, "format": "PNG", "sha256": __import__("hashlib").sha256(base64.b64decode(image64)).hexdigest()}, "remote": remote_discovery(args.remote_host, args.timeout) if args.remote_host else {"status": "skipped"}, "local_model": {} if args.skip_local else run_local(auth, env, config, image64, args.timeout), "providers": run_providers(auth, env, config, selected, image64, args.timeout)}
     args.json_output.parent.mkdir(parents=True, exist_ok=True)
     args.markdown_output.parent.mkdir(parents=True, exist_ok=True)
     args.json_output.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

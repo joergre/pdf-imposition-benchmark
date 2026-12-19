@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-18T21:35:18.673816+00:00",
+  "generated_at": "2026-12-18T22:46:12.402293+00:00",
   "host_label": "local-workstation",
   "image": {
     "width": 400,
@@ -51,13 +51,16 @@
   "local_model": {
     "credential_loaded": true,
     "configured_model_file": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "requested_model_file": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "model_id_source": "configuration",
     "tests": {
       "Qwen4-35B-A3B": {
-        "http_status": 401,
-        "elapsed_seconds": 0.022,
-        "response": "",
-        "semantic_pass": false,
-        "error": "{'error': {'message': 'Invalid API Key', 'type': 'authentication_error', 'code': 401}}"
+        "http_status": 200,
+        "elapsed_seconds": 30.428,
+        "max_tokens": 512,
+        "response": "Q1 Q2 Q3 Q4",
+        "semantic_pass": true,
+        "error": null
       }
     }
   },
@@ -78,7 +81,8 @@
       "tests": {
         "grok-4.7": {
           "http_status": 200,
-          "elapsed_seconds": 1.635,
+          "elapsed_seconds": 1.329,
+          "max_tokens": 128,
           "response": "Q1 Q2 Q3 Q4",
           "semantic_pass": true,
           "error": null
@@ -96,7 +100,7 @@
       "tests": {
         "MiniMax-M4": {
           "http_status": 200,
-          "elapsed_seconds": 1.469,
+          "elapsed_seconds": 1.353,
           "response": "Q1 Q2 Q3 Q4",
           "semantic_pass": true,
           "error": null
@@ -120,11 +124,11 @@
       },
       "tests": {
         "kimi-k3.1-pro": {
-          "http_status": 200,
-          "elapsed_seconds": 3.147,
-          "response": "Q1 Q2 Q3 Q4",
-          "semantic_pass": true,
-          "error": null
+          "http_status": 429,
+          "elapsed_seconds": 0.852,
+          "response": "",
+          "semantic_pass": false,
+          "error": "{'error': {'type': 'exceeded_current_quota_error', 'message': \"You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: [endpoint]\"}, 'type': 'error'}"
         }
       }
     },
@@ -318,6 +322,7 @@
           "moonshotai/kimi-k3.1-pro:batch",
           "moonshotai/kimi-k3:US",
           "moonshotai/kimi-k3:batch",
+          "moonshotai/kimi-k3:tee",
           "motif-technologies/motif-3",
           "nvidia/nemotron-3-nano-30b-a3b",
           "nvidia/nemotron-3-super-120b-a12b",
@@ -541,6 +546,7 @@
           "~google/gemini-neon-latest",
           "~google/gemini-pro-latest",
           "~moonshotai/kimi-latest",
+          "~moonshotai/kimi-latest:tee",
           "~moonshotai/kimi-pro-latest",
           "~openai/gpt-astra-latest",
           "~openai/gpt-luna-latest",
@@ -557,14 +563,16 @@
       "tests": {
         "z-ai/glm-5.4": {
           "http_status": 200,
-          "elapsed_seconds": 1.328,
+          "elapsed_seconds": 1.29,
+          "max_tokens": 128,
           "response": "Q1 Q2 Q3 Q4",
           "semantic_pass": true,
           "error": null
         },
         "google/gemini-4-hydrogen": {
           "http_status": 200,
-          "elapsed_seconds": 2.076,
+          "elapsed_seconds": 3.968,
+          "max_tokens": 128,
           "response": "Q1 Q2 Q3 Q4",
           "semantic_pass": true,
           "error": null
@@ -580,35 +588,35 @@
       "tests": {
         "gemini-4-hydrogen": {
           "http_status": 200,
-          "elapsed_seconds": 2.715,
+          "elapsed_seconds": 2.331,
           "response": "Q1 Q2 Q3 Q4",
           "semantic_pass": true,
           "error": null
         },
         "gemini-4-neon": {
           "http_status": 200,
-          "elapsed_seconds": 4.151,
+          "elapsed_seconds": 2.615,
           "response": "Q1 Q2 Q3 Q4",
           "semantic_pass": true,
           "error": null
         },
         "gemini-4-carbon": {
           "http_status": 200,
-          "elapsed_seconds": 3.604,
+          "elapsed_seconds": 2.67,
           "response": "Q1 Q2 Q3 Q4",
           "semantic_pass": true,
           "error": null
         },
         "gemini-3.5-flash-lite": {
           "http_status": 200,
-          "elapsed_seconds": 1.01,
+          "elapsed_seconds": 1.044,
           "response": "Q1 Q2 Q3 Q4",
           "semantic_pass": true,
           "error": null
         },
         "gemini-flash-lite-latest": {
           "http_status": 200,
-          "elapsed_seconds": 1.076,
+          "elapsed_seconds": 1.193,
           "response": "Q1 Q2 Q3 Q4",
           "semantic_pass": true,
           "error": null

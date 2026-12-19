@@ -46,6 +46,19 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("| p | `m` | 200 | True | PASS |", text)
         self.assertNotIn("access_token", text)
 
+    def test_placeholder_credential_is_resolved_from_environment(self):
+        env = {"HERMES_PROVIDER_EXAMPLE_API_KEY": "resolved-value"}
+        self.assertEqual(preflight.resolve_secret("${HERMES_PROVIDER_EXAMPLE_API_KEY}", env), "resolved-value")
+        self.assertEqual(preflight.resolve_secret("literal-token", env), "literal-token")
+        self.assertEqual(preflight.resolve_secret("${MISSING_VARIABLE}", env), "")
+
+    def test_served_model_id_falls_back_when_listing_is_unavailable(self):
+        # A read-only lookup against an unreachable endpoint must not raise and
+        # must fall back to the configured identifier.
+        fallback = "/opt/models/example/model.gguf"
+        resolved = preflight.served_model_id("http://127.0.0.1:9/v1", "token", 1.0, ["token"], fallback)
+        self.assertEqual(resolved, fallback)
+
 
 if __name__ == "__main__":
     unittest.main()

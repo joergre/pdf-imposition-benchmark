@@ -12,7 +12,7 @@ Inputs are source PDFs, reference single-page PDFs and the reviewed 164-work cla
 
 ## Measurements
 
-For every target page record MediaBox, CropBox, PDF page rotation, embedded image dimensions and effective image DPI. Estimate rotation in `{0,90,180,270}`, anisotropic scale `(s_x,s_y)`, and a normalized source box `[x0,y0,x1,y1]`. `rotation` rotates the target into source-sheet orientation; `cut_rotation` is its inverse. Version 1 used fixed 100-DPI template matching and accepted only 999/5,854 target pages. Version 2 adds blank-page verification, page geometry, AKAZE feature matching with RANSAC affine estimation, and deterministic coarse-to-fine multi-scale NCC.
+For every target page record MediaBox, CropBox, PDF page rotation, embedded image dimensions and effective image DPI. Estimate rotation in `{0,90,180,270}`, anisotropic scale `(s_x,s_y)`, and a normalized source box `[x0,y0,x1,y1]`. `rotation` rotates the target into source-sheet orientation; `cut_rotation` is its inverse. Version 1 used fixed 100-DPI template matching and accepted only 999/5,854 target pages. Version 2 adds blank-page verification, page geometry, AKAZE/SIFT feature matching with RANSAC affine estimation, deterministic coarse-to-fine multi-scale NCC, and direct-BBox validation at fixed 75/100/150/300 DPI to control raster-phase bias.
 
 # Method taxonomy v2 (research audit, 2026-12-18)
 

@@ -28,6 +28,23 @@
 - Input/output: 5 tests passed; deliberate private-path staging returned `REPO HYGIENE: BLOCKED`, exit 1; clean index returned 0 violations.
 - Finding: the pre-commit gate is executable and fails closed on forbidden content.
 
+## 2026-12-18T22:47:12+01:00 — step 1b forensic geometry on four works
+- Commit: code under test descends from `4a1d4a3`; final code hash is recorded with the v2 tag.
+- Command: read-only PyMuPDF page-box/image probe plus `build_ground_truth.py --jobs 4 --works` on the four named cases.
+- Runtime: first four-work smoke 160.41 s; alignment smoke 230.98 s; optimized two-work smoke 126.04 s.
+- Input/output: four works / 295 target pages in the first smoke; 265 numeric NCC accepts, six verified blanks, 24 review cases. The final two-work optimization retained 12 review cases out of 31.
+- Finding `2->1`: MediaBox/CropBox source and target both `[0,0,841.44,595.20]`; embedded images at 150/300 DPI; target/source pixel ratio `1.0/1.0`; rotation 0. `N=M=9` proves an uncut reference series, so fixed two-target assignment was invalid.
+- Finding `2->1 (90°)`: source MediaBox/CropBox `[0,0,595.2756,841.8614]`; target `[0,0,494.3242,355.4461]`; target PDF rotation 270°; effective embedded DPI 197.2/394.4; pixel ratio `0.59734/0.58718`. An omitted blank source slot required monotone sequence alignment.
+- Finding `4->1`: source MediaBox/CropBox `[0,0,595.2756,841.8614]`; first target `[0,0,236.9212,343.4481]`; rotation 0; pixel ratio `0.39903/0.40855`. Representative embedded image DPI values were 214.697/429.354 and 523.543/769.826. Three pages remained just below the fixed NCC gate (0.9015–0.9177).
+- Finding `1->1` blank case: source/target MediaBox/CropBox `[0,0,425.28,595.32]`; no embedded images; pixel ratio `1.0/1.0`; rotation 0; source and target variance/std/edge fraction all exactly 0. The page is `blank_page_verified`, with null NCC rather than -1.
+
+## 2026-12-18T22:47:12+01:00 — v2 unit and synthetic verification
+- Commit: final code hash is recorded with the v2 tag.
+- Command: `python -m unittest tests.test_build_ground_truth tests.test_check_repo_hygiene -v`.
+- Runtime: 0.093 s for the focused 11-test suite.
+- Input/output: 11 tests passed, including blank/nonblank separation, 1.25× anisotropic-grid-compatible scaling, 90° rotation, SIFT/RANSAC affine scale, deterministic split, uncut `N=M`, early exit and hygiene cases.
+- Finding: this OpenCV build has SIFT but no AKAZE constructor; the implementation therefore selects SIFT with L2 ratio matching and RANSAC. No new dependency was installed.
+
 ## 2026-12-18T22:36:43+01:00 — taxonomy v2 and capability preflight
 - Command: `python3 scripts/preflight_capabilities.py --remote-host '<ssh-alias>' --timeout 90`.
 - Runtime: final inference latencies are recorded per request in `reports/preflight_capabilities.json`; total wall time was not separately measured.
@@ -38,3 +55,44 @@
 - Iterations retained in the evidence trail: xAI initially returned 401 before OAuth refresh; unqualified `glm-5.4` returned 404 before the listed `z-ai/glm-5.4` ID was used. Initial Google response-text extraction was corrected to the Interactions `steps/model_output` schema and the final run passes.
 - Protocol: `PROTOCOL.md` now fixes families F0–F5, the DocLayout-YOLO checkpoint/revision/LFS hash, blind-vs-oracle F1 separation, output-geometry eligibility and the 3D-dewarping/HTR exclusions.
 - Verification: `uv run --with opencv-python-headless --with pymupdf --with numpy python -m unittest discover -s tests -v` ran 16 tests in 0.541 s, `OK`; `python3 scripts/check_repo_hygiene.py --staged` returned `REPO HYGIENE: OK (10 files, 0 violations)`.
+
+## 2026-12-18T23:49:42+01:00 — Qwen4 vision preflight: HTTP 401 fixed
+- Commit: `scripts/preflight_capabilities.py` SHA-256 `5ec07b0fc1e9cffdfb78e9eebd172a59a15d0409b3a0fb7802649547aa1c9ce0`.
+- Command: `python3 scripts/preflight_capabilities.py --remote-host '<ssh-alias>' --timeout 180`, credential supplied through the non-versioned environment variable `PREFLIGHT_LOCAL_API_KEY` (never argv, never a repository file).
+- Runtime: focused single-image run 56.119 s; final full sweep local inference 30.428 s.
+- Input/output: the same deterministic 400×400 PNG (SHA-256 `84cf4f3b23e607f69f6592b0c5bf75c3f55f8731c79f99b22c8bff91c55a45c4`); final result `PASS local-workstation Qwen4-35B-A3B: HTTP 200, labels=True`, response `Q1 Q2 Q3 Q4`.
+- Root cause 1: the provider block stores the credential as the literal placeholder `${HERMES_PROVIDER_…_API_KEY}`; `run_local()` sent that string verbatim. `resolve_secret()` now expands a bare `${NAME}` against the loaded environment, and the credential pool fallback no longer shadows an explicit override.
+- Root cause 2: after the credential fix the endpoint answered **HTTP 200 with empty content**, because this build emits `reasoning_content` before `content` and a 128-token budget was spent on reasoning. `infer_openai()` now takes an explicit `max_tokens`; the local endpoint uses `LOCAL_MAX_TOKENS = 512`, recorded per test.
+- Root cause 3: a basename-only model identifier also yields HTTP 200 with empty content. `served_model_id()` performs a read-only `/v1/models` lookup and sends the served identifier verbatim.
+- Rendering fix: `markdown_report()` now includes the local model test in the results table, not only provider tests.
+- Safety: read-only discovery only. No service restart, no unit edit, no credential-store change, no package installation.
+
+## 2026-12-18T23:49:42+01:00 — provider sweep after the fix
+- Command: same preflight invocation without `--providers` restriction; outputs `reports/preflight_capabilities.json` and `reports/preflight_capabilities.generated.md` regenerated at `2026-12-18T22:46:12Z`.
+- Input/output: PASS with `Q1 Q2 Q3 Q4` for `grok-4.7`, `MiniMax-M4`, `z-ai/glm-5.4`, `google/gemini-4-hydrogen`, the five Google OAuth IDs and the local `Qwen4-35B-A3B`.
+- Regression: `kimi-coding` / `kimi-k3.1-pro` returned **HTTP 429 (rate limit)** in this run although it passed at 21:35. This is provider-side and transient; no retry was forced and no credential was changed. Recorded as FAIL, not hidden.
+- Finding: eleven model/endpoint combinations pass the image-transport smoke test; one is rate-limited. Passing this test still proves nothing about CropBox accuracy.
+
+## 2026-12-18T23:49:42+01:00 — F1 tool inventory on two further candidate hosts
+- Command: read-only SSH inventory only — `command -v`, `tesseract --version`, `free -h`, `df -h`, `apt-cache policy`, `apt-cache search`. Nothing installed, nothing removed.
+- Input/output host A: 8 CPU cores, 15 GiB RAM, 450 GiB free on `/`; `tesseract` 5.3.4 present; an existing Python 3.12.3 OCR virtual environment present; `unpaper`, ScanTailor CLI and `pdfcropmargins` absent.
+- Input/output host B: 8 CPU cores, 15 GiB RAM, 188 GiB free on `/`; `tesseract`, the OCR virtual environment, `unpaper`, ScanTailor CLI and `pdfcropmargins` all absent.
+- Package availability: `unpaper` candidate `7.0.0-3build1`; `tesseract-ocr` candidate `5.3.4-1build5`; `scantailor-advanced`, `scantailor-cli` and `pdfcropmargins` have **no** apt candidate on either host.
+- Finding: host-level detail and the exact installation commands are deliberately kept outside this public repository in the internal preflight report. ScanTailor Advanced 1.2.1 remains an unexecuted protocol pin and is not obtainable through apt; pdfCropMargins is installable in user space.
+
+## 2026-12-18T23:49:42+01:00 — isolated worker environment and dependency manifest
+- Command: user-space `uv` virtual environment on the compute host; `uv pip install pymupdf opencv-python-headless numpy pytest pdfCropMargins PyYAML`; repository synced without `.git`, caches or backups.
+- Input/output: Python 3.12.16, `opencv-python-headless` 5.1.0.95, `pymupdf` 2.3, `pdfcropmargins` 2.2.1, `pytest` 9.2.0. No system package was installed and no service was touched.
+- Verification: `python -m pytest tests -v` collected 25 items and reported **25 passed in 0.29 s**, including the two new credential/model-id tests.
+- New files: `pyproject.toml` pins the runtime/test dependencies and pytest configuration; `env/Dockerfile.cuda` is a **text-only** specification for a later external NVIDIA cloud run. It was never built or executed, and the orchestration host ran no corpus batch and no container build.
+
+## 2026-12-19T00:41:57+01:00 — ground truth v2 full corpus run on the compute host
+- Command: `build_ground_truth.py --jobs 4` with `BENCHMARK_CORPUS_DIR`, `BENCHMARK_REF_DIR`, `BENCHMARK_OUT_DIR`, `BENCHMARK_REPORT_DIR` and `BENCHMARK_INVENTORY` set to worker-side directories.
+- Runtime: **2821.49 s** wall time, four worker processes.
+- Executed code: `scripts/build_ground_truth.py` SHA-256 `11aa0baa6a8651bbe435275973202ed741ee52864110ce1ae49206e34fb51fef`. A later fine-window refactor landed during the run, so the committed file hash is `c6a392c844c21cad470d40fdafa710cca5a7d4352cdf80ccead31ae0339a7e69`. The reported numbers belong to the executed hash; both are recorded here for auditability.
+- Input/output: 80 works, 5,854 target pages; **23 complete works** (v1: 18), **1,378** numeric NCC accepts (v1: 999), **25** verified blanks, 4,451 `needs_review`. `ground_truth_dev.jsonl` 450 rows, `ground_truth_holdout.jsonl` 396 rows. No work reported an error.
+- Per-class complete works v1→v2: `1->1` 17/25→19/25; `2->1` 1/34→3/34; `2->1 (90°)` 0/5→0/5; `4->1` 0/16→1/16.
+- Verification: `V2_VERIFY_OK {"ground_truth_dev.jsonl": 450, "ground_truth_holdout.jsonl": 396}`; every record has a 64-hex source hash, a normalized box inside `[0,1]`, rotation in `{0,90,180,270}`, and either `blank_page_verified` or `ncc_score >= 0.92`.
+- Finding: class `2->1 (90°)` still yields no complete work and `4->1` only one. `reports/2026-12-18_ground_truth_report_v2.md` therefore carries `STATUS: fehler` from the script's own all-classes-covered condition. This is a coverage statement, **not** a runtime failure, and it was deliberately left unchanged rather than relabelled.
+- Data handling: only the three slim artifacts were pulled back into the repository. The run log and run summary contain worker-local absolute paths and were kept outside the repository. All input PDFs stayed read-only.
+- Finding: a second full corpus batch was observed running on the orchestration host during this work, launched by another session. It was left untouched; the compute host run reported here is the one behind these numbers.
