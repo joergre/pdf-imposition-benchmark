@@ -224,13 +224,33 @@ def feature_scale_akaze_ransac(source: np.ndarray, target: np.ndarray) -> dict |
             "feature_detector": detector_name, "affine_target_to_source": full_matrix.tolist()}
 
 
-def _sweep_rotations(source: np.ndarray, target: np.ndarray, label: str, rotations: tuple[int, ...],
-                     refine: bool) -> dict:
-    """Coarse geometry/rotation sweep followed by feature and fine-scale NCC."""
+def match_multiscale(source: np.ndarray, target: np.ndarray, label: str, refine: bool = True,
+                     prior: dict | None = None, offset: int | None = None) -> dict:
+    """Coarse geometry/rotation search followed by feature and fine-scale NCC.
+
+    ``prior`` carries the cached real scale and dominant rotation of the work. It is
+    tried first inside a narrow window around the expected sheet position; a miss
+    falls back to the unrestricted search, so the cache never changes acceptance.
+    """
+    if prior is not None:
+        rotation = prior["rotation"]
+        rotated = rotate_image(target, rotation)
+        window = None
+        if offset is not None:
+            window = expected_window(normalized_grid_box(label, offset, source, rotated))
+        result = match_at_scale(source, rotated, tuple(prior["scale_xy"]), window)
+        if result["ncc_score"] >= NCC_MIN:
+            cols, rows = layout_for(source, rotated, label)
+            result.update({"rotation": rotation, "cut_rotation": (-rotation) % 360,
+                           "match_method": "cached_geometry_window_ncc", "grid_points": 1,
+                           "geometry_scale_xy": [source.shape[1] / (cols * rotated.shape[1]),
+                                                 source.shape[0] / (rows * rotated.shape[0])],
+                           "feature_inliers": 0, "feature_matches": 0})
+            return result
     candidates = []
     geometry_by_rotation = {}
     grid_points = 0
-    for rotation in rotations:
+    for rotation in rotations_for(label):
         rotated = rotate_image(target, rotation)
         cols, rows = layout_for(source, rotated, label)
         geometry = (source.shape[1] / (cols * rotated.shape[1]),
@@ -254,58 +274,21 @@ def _sweep_rotations(source: np.ndarray, target: np.ndarray, label: str, rotatio
     if feature:
         seeds.append(tuple(feature["scale_xy"]))
     winning_seed = "page_geometry"
-    # The fine grid only varies scale around the coarse location, so it is restricted to
-    # a window around the coarse winner instead of rescanning the whole sheet. A window
-    # that cannot hold the template simply yields -1 and cannot promote a wrong match.
-    fine_window = expected_window(best["box"]) if "box" in best else None
     for seed_index, seed in enumerate(seeds):
         for fx in FINE_GRID:
             for fy in FINE_GRID:
                 scale = (seed[0] * fx, seed[1] * fy)
-                result = match_at_scale(source, rotated, scale, fine_window)
+                result = match_at_scale(source, rotated, scale)
                 grid_points += 1
                 result.update({"rotation": best_rotation, "cut_rotation": (-best_rotation) % 360})
                 if result["ncc_score"] > best["ncc_score"]:
                     best = result
                     winning_seed = "feature_ransac" if seed_index else "page_geometry"
-                    if "box" in result:
-                        fine_window = expected_window(result["box"])
     best.update({"match_method": winning_seed + "_multiscale_ncc",
                  "geometry_scale_xy": list(geometry_by_rotation[best_rotation]),
                  "grid_points": grid_points, "feature_inliers": feature["inliers"] if feature else 0,
                  "feature_matches": feature["matches"] if feature else 0})
     return best
-
-
-def match_multiscale(source: np.ndarray, target: np.ndarray, label: str, refine: bool = True,
-                     prior: dict | None = None, offset: int | None = None) -> dict:
-    """Coarse geometry/rotation search followed by feature and fine-scale NCC.
-
-    ``prior`` carries the cached real scale and dominant rotation of the work. It is
-    tried first inside a narrow window around the expected sheet position. If that
-    misses, the coarse sweep is restricted to the cached rotation; if that also stays
-    below the gate, the full rotation sweep runs. The cache therefore only narrows
-    where we look and can never turn a miss into an accept.
-    """
-    if prior is not None:
-        rotation = prior["rotation"]
-        rotated = rotate_image(target, rotation)
-        window = None
-        if offset is not None:
-            window = expected_window(normalized_grid_box(label, offset, source, rotated))
-        result = match_at_scale(source, rotated, tuple(prior["scale_xy"]), window)
-        if result["ncc_score"] >= NCC_MIN:
-            cols, rows = layout_for(source, rotated, label)
-            result.update({"rotation": rotation, "cut_rotation": (-rotation) % 360,
-                           "match_method": "cached_geometry_window_ncc", "grid_points": 1,
-                           "geometry_scale_xy": [source.shape[1] / (cols * rotated.shape[1]),
-                                                 source.shape[0] / (rows * rotated.shape[0])],
-                           "feature_inliers": 0, "feature_matches": 0})
-            return result
-        narrow = _sweep_rotations(source, target, label, (rotation,), refine)
-        if narrow["ncc_score"] >= NCC_MIN:
-            return narrow
-    return _sweep_rotations(source, target, label, rotations_for(label), refine)
 
 
 def direct_geometry(source_page: pymupdf.Page, target_page: pymupdf.Page) -> dict:
@@ -514,13 +497,13 @@ def reconstruct_work(row: dict, source: str, reference: str) -> dict:
                 continue
             accepted = next((x for x in attempts if not x[2]["needs_review"]), None)
             if accepted is None:
-                # Only the strongest coarse candidate triggers SIFT/RANSAC and the 5x5
-                # fine grid. This bounds work when a source slot was omitted.
-                strongest = sorted(attempts, key=lambda x: x[2]["ncc_score"], reverse=True)[:1]
+                # Only the two strongest coarse candidates trigger SIFT/RANSAC and
+                # the 5x5 fine grid. This bounds work when a source slot was omitted.
+                strongest = sorted(attempts, key=lambda x: x[2]["ncc_score"], reverse=True)[:2]
                 for candidate_slot, source_index, coarse in strongest:
                     result = evaluate_target_slot(source_doc[source_index], gray_cache[source_index],
                                                   target_path, match_class, candidate_slot % per_sheet,
-                                                  refine=True, prior=usable_prior)
+                                                  refine=True)
                     result["source_slot_skipped"] = candidate_slot - slot
                     attempts.append((candidate_slot, source_index, result))
                 accepted = next((x for x in attempts if not x[2]["needs_review"]), None)

@@ -26,6 +26,7 @@ The primary output is a lossless PDF CropBox operation. OCR text quality alone i
 ## F1 — classical image and PDF geometry
 
 - **ScanTailor Advanced 1.2.1**, **pdfCropMargins 2.2.1**, **unpaper 7.0.0**.
+- **ScanTailor Advanced CLI finding (2026-12-19):** tag `v1.2.1` (peeled commit `5eaac1884cdcabb6514bd632114f688631bd8dbc`) has no CLI target: `src/CMakeLists.txt` adds no `cli` component and `src/app/CMakeLists.txt` defines only the GUI executable. The upstream maintainer states in [issue #1](https://github.com/4lex4/scantailor-advanced/issues/1#issuecomment-340289801) that the old CLI needs rework and does not work correctly. `QT_QPA_PLATFORM=offscreen` does not create a batch interface. ScanTailor Advanced 1.2.1 is therefore excluded from the blind batch leaderboard in this setup; no GUI/offscreen automation workaround is used. Sources: [src/CMakeLists.txt](https://github.com/ScanTailor-Advanced/scantailor-advanced/blob/v1.2.1/src/CMakeLists.txt), [src/app/CMakeLists.txt](https://github.com/ScanTailor-Advanced/scantailor-advanced/blob/v1.2.1/src/app/CMakeLists.txt).
 - **Blind end-to-end:** no page-specific rotation oracle. An optional automatic orientation stage is `tesseract --psm 0` (OSD), with failures and low-confidence results recorded rather than manually corrected.
 - **Oracle-class ablation:** `--pre-rotate 90` is supplied only in the separately labelled ablation. It is forbidden in blind runs.
 - An **OpenCV fold detector** is an additional deterministic candidate. Its thresholds and kernel sizes are fixed before holdout evaluation.

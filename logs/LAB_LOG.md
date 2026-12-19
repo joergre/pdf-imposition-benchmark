@@ -96,3 +96,26 @@
 - Finding: class `2->1 (90°)` still yields no complete work and `4->1` only one. `reports/2026-12-18_ground_truth_report_v2.md` therefore carries `STATUS: fehler` from the script's own all-classes-covered condition. This is a coverage statement, **not** a runtime failure, and it was deliberately left unchanged rather than relabelled.
 - Data handling: only the three slim artifacts were pulled back into the repository. The run log and run summary contain worker-local absolute paths and were kept outside the repository. All input PDFs stayed read-only.
 - Finding: a second full corpus batch was observed running on the orchestration host during this work, launched by another session. It was left untouched; the compute host run reported here is the one behind these numbers.
+
+## 2026-12-19T01:37:22+01:00 — v2 hash alignment, coverage and six-case forensics
+- Process check: `ps -C python -C python3 -o pid=,args= | awk '/build_ground_truth[.]py/ {print}'` produced no output on the orchestration host and the compute host. No process was killed in this step.
+- Hash finding: executed `11aa0baa…` versus committed `c6a392c8…` differed in fine-search windowing, cached-rotation fallback and one-versus-two refined slot candidates. The existing JSONL belongs only to `11aa0baa…`; `scripts/build_ground_truth.py` is now byte-identical to it, verified by equal full SHA-256 output and empty `diff -u`. Backup: `scripts/build_ground_truth.py.bak-2026-12-19`.
+- Split output: dev contains 14 works / 450 sheets / 459 targets; holdout 9 works / 396 sheets / 408 targets. Per class dev is 11/2/0/1 works and 350/97/0/3 sheets; holdout is 8/1/0/0 works and 384/12/0/0 sheets. `2->1 (90°)` is absent from both; `4->1` is dev-only.
+- Rejection totals by class are 60 / 4,145 / 138 / 108 for `1->1`, `2->1`, `2->1 (90°)`, `4->1`, respectively (4,451 total).
+- Command: `v2_forensics.py --worker-root . --matcher <executed-matcher> --output <results> --jobs 12` in the worker environment. Two highest-scoring rejected pages per requested class were selected; all six reconstructed NCC values exactly matched the report.
+- Finding: all six pass the separate v2.1 candidate gate (1,707–3,195 inliers; RMS reprojection error 0.082–0.432 px; thresholds at least 40 and below 1.5 px). Otsu NCC worsens all six; best −3°..+3° deskew remains 0°; affine warp NCC rises to 0.926716–0.966172. The measured dominant cause is subpixel/raster-phase alignment and resampling, not large-angle deskew or a demonstrated wrong box.
+- Verification: `31 passed in 0.27s`, including five new focused forensic tests. No full-corpus v2.1 batch was launched.
+- Detail: `reports/2026-12-19_v2_forensics.md`.
+
+## 2026-12-19T01:37:22+01:00 — F1 tools and ScanTailor Advanced CLI finding
+- Command: approved package installation plus `unpaper --version`; dedicated-venv installation plus `pdfcropmargins --version` on the F1 host.
+- Output: `7.0.0` (package `7.0.0-3build1`) and `pdfCropMargins 2.2.1`. No service was restarted.
+- Source finding: ScanTailor Advanced tag `v1.2.1` peels to `5eaac1884cdcabb6514bd632114f688631bd8dbc`; `src/CMakeLists.txt` has no CLI subdirectory and `src/app/CMakeLists.txt` builds only the GUI target. Upstream issue #1 states that the old CLI needs rework. `QT_QPA_PLATFORM=offscreen` does not supply a missing batch interface.
+- Build finding: no CLI build is possible from that target set. A GUI build was not attempted because the F1 host inventory has no cmake/qmake/pkg-config and no further system packages were approved. This is recorded as a methodological exclusion, not hidden by GUI automation.
+
+## 2026-12-19T01:37:22+01:00 — local multimodal latency decomposition
+- Command: `measure_vision_latency.py` against the existing local-workstation endpoint with the deterministic 400×400 PNG; no restart or service change.
+- Default output: HTTP 200, wall 2.533 s, prompt 186 tokens / 549.069 ms, 123 completion tokens / 1,790.934 ms, 415 reasoning characters, correct `Q1 Q2 Q3 Q4`.
+- Disabled-thinking output: `chat_template_kwargs: {"enable_thinking": false}` is supported; HTTP 200, wall 0.718 s, prompt 187 tokens / 528.855 ms, 9 completion tokens / 160.362 ms, zero reasoning characters, correct response.
+- Image accounting: image request 187 prompt tokens versus 41 in the text control, a difference of 146. One-token controls were cache-warm and are not claimed as cold encoding timings.
+- Limitation: the earlier 30.428 s response retained no `timings`/`usage` and was not reproduced. Its prompt/generation split cannot be reconstructed honestly; only the fresh measurements above are quantitative evidence.
