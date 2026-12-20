@@ -31,6 +31,7 @@ import run_f2_f3_pod  # noqa: E402
 import evaluate_part2  # noqa: E402
 import analyze_margin_effect  # noqa: E402
 import render_comparison_figure  # noqa: E402
+import build_morning_pack  # noqa: E402
 
 
 def test_commit_hash_can_be_injected_on_exported_worker(monkeypatch):
@@ -755,3 +756,72 @@ def test_comparison_figure_is_a_300_dpi_png(tmp_path):
         assert result.format == "PNG"
         assert result.info["dpi"] == pytest.approx((300, 300), abs=0.1)
         assert result.width >= 3000
+
+
+def test_morning_pack_consolidates_metrics_on_exact_subset_intersection(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    from PIL import Image
+
+    document = fitz.open()
+    for _ in range(3):
+        document.new_page(width=100, height=100)
+    document.save(tmp_path / "work.pdf")
+    document.close()
+    ground_truth = [
+        {"work_id": "work", "source_page": page, "class": "1->1",
+         "quell_pdf_sha256": hashlib.sha256((tmp_path / "work.pdf").read_bytes()).hexdigest(),
+         "targets": [{"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+        for page in range(1, 4)
+    ]
+
+    def prediction(page, exact=True):
+        return {"work_id": "work", "source_page": page, "latency_seconds": page / 10,
+                "predictions": [{"target_page": 1, "box": [0, 0, 1, 1] if exact else [0, 0, 0.5, 1],
+                                 "cut_rotation": 0, "rotation": 0}]}
+
+    files = {}
+    run_rows = {
+        "full_f0": [prediction(page) for page in range(1, 4)],
+        "full_f4": [prediction(page, page == 1) for page in range(1, 4)],
+        "f0": [prediction(1), prediction(2)],
+        "f1": [prediction(1, False), prediction(2, False)],
+        "f4": [prediction(1), prediction(3)],
+        "f4b": [prediction(1)],
+    }
+    for name, rows in run_rows.items():
+        path = tmp_path / f"{name}.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        files[name] = path
+    gt_path = tmp_path / "gt.jsonl"
+    gt_path.write_text("".join(json.dumps(row) + "\n" for row in ground_truth), encoding="utf-8")
+    cropbox_path = tmp_path / "cropbox_invariance.json"
+    cropbox_path.write_text(json.dumps({
+        "summary": {"audited": 1, "content_identical": 1, "images_identical": 1, "mutations": 0},
+        "results": [{"work_id": "work", "class": "1->1", "source_page": 1,
+                     "content_sha256_equal": True, "image_sha256_equal": True,
+                     "cropbox_changed": True, "writer_mutation_detected": False}],
+    }), encoding="utf-8")
+    figure = tmp_path / "comparison.png"
+    Image.new("RGB", (10, 10), "white").save(figure, dpi=(300, 300))
+    output = tmp_path / "morning.md"
+
+    assert build_morning_pack.main([
+        "--ground-truth", str(gt_path), "--corpus-dir", str(tmp_path),
+        "--cropbox-json", str(cropbox_path),
+        "--full-runs", f"F0={files['full_f0']}", "--full-runs", f"F4={files['full_f4']}",
+        "--subset-runs", f"F0={files['f0']}", "--subset-runs", f"F1={files['f1']}",
+        "--subset-runs", f"F4={files['f4']}", "--subset-runs", f"F4b={files['f4b']}",
+        "--figure-png", str(figure), "--output-md", str(output),
+    ]) == 0
+
+    markdown = output.read_text(encoding="utf-8")
+    assert "## 1. Stream-Invarianz" in markdown
+    assert "## 2. Voll-Holdout (549 Bögen)" in markdown
+    assert "## 3. Exakte Schnittmenge (105-Bögen-Subset)" in markdown
+    assert "N_intersection = **1**" in markdown
+    assert "EM sheet work-bootstrap 95%" in markdown
+    assert "Real ink clip targets" in markdown and "McNemar p exact" in markdown
+    assert "![Vergleich der Verfahren](comparison.png)" in markdown
+    assert "## 4. SHA-256-Prüfsummen" in markdown
+    assert hashlib.sha256(gt_path.read_bytes()).hexdigest() in markdown
+    assert hashlib.sha256(figure.read_bytes()).hexdigest() in markdown
