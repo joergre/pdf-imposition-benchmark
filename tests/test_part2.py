@@ -28,6 +28,7 @@ from evaluate_part2 import (exact_mcnemar, evaluate_rows, kendall_tau,  # noqa: 
 from run_f2_f3_pod import (CANDIDATES, execute_adapter, normalize_prediction_document,  # noqa: E402
                            pod_plan)
 import run_f2_f3_pod  # noqa: E402
+import evaluate_part2  # noqa: E402
 
 
 def test_commit_hash_can_be_injected_on_exported_worker(monkeypatch):
@@ -173,6 +174,119 @@ def test_evaluation_em_rotation_latency_and_cost():
     assert result["targets"] == 1 and result["em_split"] == 1.0
     assert result["bclr"] == 0.0 and result["p50_latency_seconds"] == 2
     assert result["cost_per_target_usd"] == pytest.approx(0.01)
+
+
+def test_evaluation_em_sheet_requires_every_target_on_the_source_sheet():
+    gt = {"class": "2->1", "work_id": "w", "source_page": 1,
+          "targets": [
+              {"target_page": 1, "box": [0, 0, 0.5, 1], "cut_rotation": 0, "rotation": 0},
+              {"target_page": 2, "box": [0.5, 0, 1, 1], "cut_rotation": 0, "rotation": 0},
+          ]}
+    pred = {"class": "2->1", "work_id": "w", "source_page": 1,
+            "predictions": [
+                {"target_page": 1, "box": [0, 0, 0.5, 1], "cut_rotation": 0, "rotation": 0},
+                {"target_page": 2, "box": [0.5, 0, 0.75, 1], "cut_rotation": 0, "rotation": 0},
+            ]}
+    result = evaluate_rows([gt], [pred])
+    assert result["sheets"] == 1
+    assert result["em_split"] == 0.5
+    assert result["em_sheet"] == 0.0
+    assert result["em_sheet_work_bootstrap_95"]["iterations"] == 2000
+    assert result["em_sheet_work_bootstrap_95"]["works"] == 1
+    assert result["em_sheet_work_bootstrap_95"]["cluster_mean"] == 0.0
+
+
+@pytest.mark.parametrize(("predicted_pages", "expected"), [
+    ([1, 2], 1.0),
+    ([1], 0.0),
+    ([1, 2, 3], 0.0),
+    ([1, 1], 0.0),
+], ids=["exact", "missing", "unexpected", "duplicate"])
+def test_evaluation_em_sheet_requires_exact_unique_target_page_set(predicted_pages, expected):
+    gt = {"class": "2->1", "work_id": "w", "source_page": 1,
+          "targets": [
+              {"target_page": 1, "box": [0, 0, 0.5, 1], "cut_rotation": 0, "rotation": 0},
+              {"target_page": 2, "box": [0.5, 0, 1, 1], "cut_rotation": 0, "rotation": 0},
+          ]}
+    boxes = {1: [0, 0, 0.5, 1], 2: [0.5, 0, 1, 1], 3: [0, 0, 1, 1]}
+    pred = {"class": "2->1", "work_id": "w", "source_page": 1,
+            "predictions": [{"target_page": page, "box": boxes[page], "cut_rotation": 0, "rotation": 0}
+                            for page in predicted_pages]}
+    assert evaluate_rows([gt], [pred])["em_sheet"] == expected
+
+
+def test_evaluation_committed_metrics_use_only_released_ground_truth_sheets():
+    ground_truth = [
+        {"class": "1->1", "work_id": "w", "source_page": page,
+         "targets": [{"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+        for page in range(1, 5)
+    ]
+
+    def prediction(page, box=None, **flags):
+        return {"class": "1->1", "work_id": "w", "source_page": page,
+                "predictions": [{"target_page": 1, "box": box or [0, 0, 1, 1],
+                                 "cut_rotation": 0, "rotation": 0}], **flags}
+
+    rows = [prediction(1), prediction(2, [0, 0, 0.5, 1]),
+            prediction(3, abstained=True), prediction(4, quarantined=True)]
+    result = evaluate_rows(ground_truth, rows)
+    assert result["sheets"] == 4
+    assert result["abstention_rate"] == 0.25
+    assert result["quarantine_rate"] == 0.25
+    assert result["em_split"] == 0.75
+    assert result["em_sheet"] == 0.75
+    assert result["bclr"] == 0.25
+    assert result["committed_sheets"] == 2
+    assert result["em_split_committed"] == 0.5
+    assert result["em_sheet_committed"] == 0.5
+    assert result["bclr_committed"] == 0.5
+
+    empty = evaluate_rows(ground_truth, [prediction(1, abstained=True)])
+    assert empty["committed_sheets"] == 0
+    assert empty["em_split_committed"] is None
+    assert empty["em_sheet_committed"] is None
+    assert empty["bclr_committed"] is None
+
+
+def test_sheet_mcnemar_pairs_identical_source_sheets_and_is_reported(tmp_path):
+    ground_truth = [
+        {"class": "1->1", "work_id": "w", "source_page": page,
+         "targets": [{"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+        for page in range(1, 5)
+    ]
+
+    def prediction(page, exact):
+        return {"class": "1->1", "work_id": "w", "source_page": page,
+                "predictions": [{"target_page": 1, "box": [0, 0, 1, 1] if exact else [0, 0, 0.5, 1],
+                                 "cut_rotation": 0, "rotation": 0}]}
+
+    baseline_rows = [prediction(1, True), prediction(2, False), prediction(3, False)]
+    candidate_rows = [prediction(1, False), prediction(2, True), prediction(3, True), prediction(4, True)]
+    gt_path = tmp_path / "gt.jsonl"
+    baseline_path = tmp_path / "f0.jsonl"
+    candidate_path = tmp_path / "candidate.jsonl"
+    for path, rows in ((gt_path, ground_truth), (baseline_path, baseline_rows), (candidate_path, candidate_rows)):
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    output_json = tmp_path / "report.json"
+    output_md = tmp_path / "report.md"
+    assert evaluate_part2.main(["--ground-truth", str(gt_path),
+                                "--predictions", f"f0={baseline_path}",
+                                "--predictions", f"candidate={candidate_path}",
+                                "--output-json", str(output_json), "--output-md", str(output_md)]) == 0
+    report = json.loads(output_json.read_text(encoding="utf-8"))
+    candidate = next(run for run in report["runs"] if run["name"] == "candidate")
+    assert candidate["mcnemar_sheet_vs_best_f0_f1"] == {
+        "baseline": "f0", "paired_sheets": 3, "b": 2, "c": 1, "p_exact": 1.0,
+    }
+    assert "mcnemar_vs_best_f0_f1" in candidate
+    markdown = output_md.read_text(encoding="utf-8")
+    assert "## Sheet-level McNemar" in markdown
+    assert "| candidate | f0 | 3 | 2 | 1 | 1.0 |" in markdown
+    assert "Box Content Loss Rate, geometric inclusion < 0.98" in markdown
+    assert "| Run | Targets | Sheets | EM split | EM sheet |" in markdown
+    assert "## All sheets vs committed sheets" in markdown
+    assert ("| Run | Sheets | Abstention rate | Quarantine rate | EM split all | EM sheet all | BCLR all | "
+            "Committed sheets | EM split committed | EM sheet committed | BCLR committed |") in markdown
 
 
 def test_pod_pins_normalization_and_plan():

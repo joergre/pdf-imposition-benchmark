@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Evaluate part-2 predictions with work-cluster uncertainty and exact tests."""
+"""Evaluate part-2 predictions with work-cluster uncertainty and exact tests.
+
+BCLR means Box Content Loss Rate, geometric inclusion < 0.98.
+"""
 from __future__ import annotations
 
 import argparse
@@ -7,7 +10,7 @@ import itertools
 import json
 import math
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -44,7 +47,7 @@ def exact_mcnemar(b: int, c: int) -> float:
     return min(1.0, 2.0 * probability)
 
 
-def work_bootstrap(values_by_work: dict[str, Sequence[float]], iterations: int = 2000,
+def work_bootstrap(values_by_work: Mapping[str, Sequence[float]], iterations: int = 2000,
                    confidence: float = 0.95, rng: np.random.Generator | None = None) -> dict[str, Any]:
     """Resample works, not sheets, to preserve within-work clustering."""
     rng = rng or np.random.default_rng(SEED)
@@ -66,7 +69,36 @@ def _record_key(row: dict[str, Any]) -> tuple[str, int]:
     return str(row["work_id"]), int(row["source_page"])
 
 
-def evaluate_rows(ground_truth: Sequence[dict[str, Any]], predictions: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def sheet_em(ground_truth: Sequence[dict[str, Any]],
+             predictions: Sequence[dict[str, Any]]) -> dict[tuple[str, int], int]:
+    """Return all-or-nothing exact match for each evaluated source sheet."""
+    gt_by_key = {_record_key(row): row for row in ground_truth}
+    values: dict[tuple[str, int], int] = {}
+    for prediction in predictions:
+        key = _record_key(prediction)
+        truth = gt_by_key.get(key)
+        if truth is None:
+            continue
+        predicted_targets = prediction.get("predictions") or []
+        predicted_pages = [int(p.get("target_page", index + 1))
+                           for index, p in enumerate(predicted_targets)]
+        truth_targets = {int(target["target_page"]): target for target in truth["targets"]}
+        pages_exact = (len(predicted_pages) == len(set(predicted_pages)) and
+                       set(predicted_pages) == set(truth_targets))
+        targets_em = []
+        for index, predicted in enumerate(predicted_targets):
+            target_page = int(predicted.get("target_page", index + 1))
+            target = truth_targets.get(target_page)
+            if target is None:
+                continue
+            rotation_exact = (int(predicted.get("cut_rotation", 0)) % 360 == int(target["cut_rotation"]) % 360 and
+                              int(predicted.get("rotation", 0)) % 360 == int(target["rotation"]) % 360)
+            targets_em.append(box_iou(predicted["box"], target["box"]) >= 0.90 and rotation_exact)
+        values[key] = int(pages_exact and len(targets_em) == len(truth_targets) and all(targets_em))
+    return values
+
+
+def _evaluate_rows(ground_truth: Sequence[dict[str, Any]], predictions: Sequence[dict[str, Any]]) -> dict[str, Any]:
     gt_by_key = {_record_key(row): row for row in ground_truth}
     details = []
     sheet_latencies, sheet_costs, taus = [], [], []
@@ -110,8 +142,14 @@ def evaluate_rows(ground_truth: Sequence[dict[str, Any]], predictions: Sequence[
         if prediction.get("latency_seconds") is not None:
             sheet_latencies.append(float(prediction["latency_seconds"]))
         sheet_costs.append(float(prediction.get("cost_usd", 0.0)))
+    sheet_values = sheet_em(ground_truth, predictions)
+    sheet_values_by_work: dict[str, list[float]] = {}
+    for (work_id, _source_page), value in sheet_values.items():
+        sheet_values_by_work.setdefault(work_id, []).append(float(value))
+    em_sheet = float(np.mean(list(sheet_values.values()))) if sheet_values else None
     if not details:
-        return {"targets": 0, "sheets": len(predictions), "em_split": None}
+        return {"targets": 0, "sheets": len(predictions), "em_split": None, "em_sheet": em_sheet,
+                "em_sheet_work_bootstrap_95": work_bootstrap(sheet_values_by_work)}
     ious = [float(row["iou"]) for row in details]
     by_work: dict[str, list[float]] = {}
     for row in details:
@@ -119,6 +157,7 @@ def evaluate_rows(ground_truth: Sequence[dict[str, Any]], predictions: Sequence[
     result = {
         "targets": len(details), "sheets": len(predictions),
         "em_split": float(np.mean([row["em"] for row in details])),
+        "em_sheet": em_sheet,
         "iou_mean": float(np.mean(ious)), "iou_p50": percentile(ious, 0.5), "iou_p95": percentile(ious, 0.95),
         "content_inclusion_recall": float(np.mean([row["inclusion"] for row in details])),
         "overcrop_rate": float(np.mean([row["overcrop"] for row in details])),
@@ -134,6 +173,26 @@ def evaluate_rows(ground_truth: Sequence[dict[str, Any]], predictions: Sequence[
         "unexpected_targets": sum(bool(row["unexpected_prediction"]) for row in details),
     }
     result["em_split_work_bootstrap_95"] = work_bootstrap(by_work)
+    result["em_sheet_work_bootstrap_95"] = work_bootstrap(sheet_values_by_work)
+    return result
+
+
+def evaluate_rows(ground_truth: Sequence[dict[str, Any]], predictions: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Evaluate all sheets and, separately, only non-abstained/non-quarantined sheets."""
+    result = _evaluate_rows(ground_truth, predictions)
+    gt_by_key = {_record_key(row): row for row in ground_truth}
+    committed = [row for row in predictions
+                 if _record_key(row) in gt_by_key and not row.get("abstained") and not row.get("quarantined")]
+    result["committed_sheets"] = len(committed)
+    committed_keys = {_record_key(row) for row in committed}
+    if committed:
+        committed_ground_truth = [row for row in ground_truth if _record_key(row) in committed_keys]
+        committed_result = _evaluate_rows(committed_ground_truth, committed)
+        for metric in ("em_split", "em_sheet", "bclr"):
+            result[f"{metric}_committed"] = committed_result.get(metric)
+    else:
+        for metric in ("em_split", "em_sheet", "bclr"):
+            result[f"{metric}_committed"] = None
     return result
 
 
@@ -187,15 +246,32 @@ def evaluate_run(ground_truth: Sequence[dict[str, Any]], rows: Sequence[dict[str
 
 def markdown_report(report: dict[str, Any]) -> str:
     lines = ["# Part-2 benchmark evaluation", "", f"Generated: `{report['created_utc']}`; seed: `{SEED}`.", "",
-             "EM requires IoU >= 0.90 and exact cut/final rotation. BCLR is the fraction with content inclusion < 0.98.",
+             "EM requires IoU >= 0.90 and exact cut/final rotation. BCLR: Box Content Loss Rate, geometric inclusion < 0.98.",
              "Bootstrap intervals resample works (B=2000); McNemar is exact and two-sided.", "",
-             "| Run | Targets | EM | IoU mean | Inclusion | Overcrop | BCLR | p50 s | p95 s | Cost/target |",
-             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+             "| Run | Targets | Sheets | EM split | EM sheet | IoU mean | Inclusion | Overcrop | BCLR | p50 s | p95 s | Cost/target |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for run in report["runs"]:
         s = run["evaluation"]["summary"]
-        lines.append(f"| {run['name']} | {s.get('targets', 0)} | {s.get('em_split')} | {s.get('iou_mean')} | "
+        lines.append(f"| {run['name']} | {s.get('targets', 0)} | {s.get('sheets', 0)} | {s.get('em_split')} | "
+                     f"{s.get('em_sheet')} | {s.get('iou_mean')} | "
                      f"{s.get('content_inclusion_recall')} | {s.get('overcrop_rate')} | {s.get('bclr')} | "
                      f"{s.get('p50_latency_seconds')} | {s.get('p95_latency_seconds')} | {s.get('cost_per_target_usd')} |")
+    lines.extend(["", "## All sheets vs committed sheets", "",
+                  "| Run | Sheets | Abstention rate | Quarantine rate | EM split all | EM sheet all | BCLR all | "
+                  "Committed sheets | EM split committed | EM sheet committed | BCLR committed |",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
+    for run in report["runs"]:
+        s = run["evaluation"]["summary"]
+        lines.append(f"| {run['name']} | {s.get('sheets')} | {s.get('abstention_rate')} | {s.get('quarantine_rate')} | "
+                     f"{s.get('em_split')} | {s.get('em_sheet')} | {s.get('bclr')} | {s.get('committed_sheets')} | "
+                     f"{s.get('em_split_committed')} | {s.get('em_sheet_committed')} | {s.get('bclr_committed')} |")
+    lines.extend(["", "## Sheet-level McNemar vs best f0/f1", "",
+                  "| Run | Baseline | Paired sheets | b | c | p exact |", "|---|---|---:|---:|---:|---:|"])
+    for run in report["runs"]:
+        comparison = run.get("mcnemar_sheet_vs_best_f0_f1")
+        if comparison:
+            lines.append(f"| {run['name']} | {comparison['baseline']} | {comparison['paired_sheets']} | "
+                         f"{comparison['b']} | {comparison['c']} | {comparison['p_exact']} |")
     lines.extend(["", "## Pareto front (BCLR = 0)", "", "```json",
                   json.dumps(report["pareto_front"], indent=2, sort_keys=True), "```", "",
                   "## Abstention gate design", "", "```json",
@@ -241,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
                             int(pred.get("cut_rotation", 0)) % 360 == int(target["cut_rotation"]) % 360)
             return values
         best_values = target_em(detailed[best["name"]])
+        best_sheet_values = sheet_em(ground_truth, detailed[best["name"]])
         for run in runs:
             values = target_em(detailed[run["name"]])
             keys = set(values) & set(best_values)
@@ -248,6 +325,14 @@ def main(argv: list[str] | None = None) -> int:
             c = sum(values[k] == 0 and best_values[k] == 1 for k in keys)
             run["mcnemar_vs_best_f0_f1"] = {"baseline": best["name"], "b": b, "c": c,
                                                "p_exact": exact_mcnemar(b, c)}
+            sheet_values = sheet_em(ground_truth, detailed[run["name"]])
+            sheet_keys = set(sheet_values) & set(best_sheet_values)
+            sheet_b = sum(sheet_values[k] == 1 and best_sheet_values[k] == 0 for k in sheet_keys)
+            sheet_c = sum(sheet_values[k] == 0 and best_sheet_values[k] == 1 for k in sheet_keys)
+            run["mcnemar_sheet_vs_best_f0_f1"] = {
+                "baseline": best["name"], "paired_sheets": len(sheet_keys), "b": sheet_b, "c": sheet_c,
+                "p_exact": exact_mcnemar(sheet_b, sheet_c),
+            }
     pareto_input = [{"run": run["name"], "cost": run["evaluation"]["summary"].get("cost_per_target_usd") or 0,
                      "latency": run["evaluation"]["summary"].get("p95_latency_seconds") or 0,
                      "bclr": run["evaluation"]["summary"].get("bclr", 1)} for run in runs]
