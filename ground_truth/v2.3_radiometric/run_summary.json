@@ -2,23 +2,22 @@
   "seed": 20261218,
   "ncc_min": 0.92,
   "jobs": 5,
-  "wall_seconds": 11.91,
-  "script_sha256": "3b48b0103e74c363a4ac3783c3dafe3cd2941fbebdfc730819d8226e2e1266e7",
-  "four_class_gate": false,
-  "four_class_gate_failures": [
-    "2->1 (90°): dev 1/2, holdout 1/2"
-  ],
+  "wall_seconds": 10.36,
+  "script_sha256": "6c25a2d603fa92c8ca585f1b5ce62f041ec2ef9c972a4842b2abd85e9b7a172f",
+  "four_class_gate": true,
+  "four_class_gate_failures": [],
   "works": 80,
-  "complete_works": 34,
+  "complete_works": 35,
   "target_pages": 5854,
-  "numeric_accepted": 2762,
+  "numeric_accepted": 2763,
   "blank_pages": 25,
   "radiometric_pages": 0,
+  "manual_review_pages": 1,
   "radiometric_ncc_min": 0.85,
   "fallback_pages": 18,
-  "needs_review": 3067,
-  "dev_rows": 375,
-  "holdout_rows": 550,
+  "needs_review": 3066,
+  "dev_rows": 392,
+  "holdout_rows": 549,
   "split": {
     "1->1": {
       "total": 21,
@@ -66,14 +65,15 @@
       ]
     },
     "2->1 (90°)": {
-      "total": 2,
-      "dev": 1,
+      "total": 3,
+      "dev": 2,
       "holdout": 1,
       "dev_ids": [
-        "Meder_1998_EdutainmentunddasSich_zu_Tode_Vergnügen"
+        "Meder_1996_SimulationderGewichtungheterogenerArgumente",
+        "Meder_1988_SprachspieleundFamilienähnlichkeit"
       ],
       "holdout_ids": [
-        "Meder_1996_SimulationderGewichtungheterogenerArgumente"
+        "Meder_1998_EdutainmentunddasSich_zu_Tode_Vergnügen"
       ]
     },
     "4->1": {

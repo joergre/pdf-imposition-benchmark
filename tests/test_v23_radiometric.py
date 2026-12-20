@@ -95,5 +95,54 @@ class RadiometricRetryIntegrationTests(unittest.TestCase):
             self.assertTrue(result["complete"])
 
 
+class ManualReviewTests(unittest.TestCase):
+    def previous(self):
+        targets = [
+            {"target_page": 30, "target_file": "seite_030.pdf", "ncc_score": 0.881708,
+             "match_method": "page_geometry_multiscale_ncc", "needs_review": True,
+             "rotation": 90, "box": [0.1, 0.4, 0.9, 0.8]},
+            {"target_page": 31, "target_file": "seite_031.pdf", "ncc_score": 0.5,
+             "match_method": "page_geometry_multiscale_ncc", "needs_review": True,
+             "rotation": 90, "box": [0.1, 0.4, 0.9, 0.8]},
+        ]
+        return {"id": "manual-work", "class": "2->1 (90°)", "M": 1, "N": 2,
+                "records": [{"work_id": "manual-work", "class": "2->1 (90°)", "source_page": 16,
+                             "quell_pdf_sha256": "0" * 64, "targets": targets}],
+                "scores": [0.881708, 0.5], "needs_review": [{"target_page": 30}, {"target_page": 31}],
+                "errors": [], "blank_pages": 0, "complete": False, "seconds": 1.0}
+
+    def review(self, target_page=30):
+        return {"work_id": "manual-work", "source_page": 16, "target_page": target_page,
+                "box": [0.099083, 0.412143, 0.900701, 0.793476], "rotation": 90,
+                "match_method": "manual_review_verified", "needs_review": False,
+                "review_reason": "Sichtprüfung am Kontaktbogen: Rand-NCC-Artefakt.",
+                "review_evidence": {"sift_inliers": 4407, "rms_px": 0.221320}}
+
+    def test_only_explicitly_listed_unresolved_page_is_overridden(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            path = Path(tempdir) / "manual_reviews.jsonl"
+            path.write_text(gt.json.dumps(self.review()) + "\n", encoding="utf-8")
+            result = gt.apply_manual_reviews([self.previous()], path)[0]
+
+        listed, unlisted = result["records"][0]["targets"]
+        self.assertFalse(listed["needs_review"])
+        self.assertEqual(listed["match_method"], "manual_review_verified")
+        self.assertEqual(listed["box"], self.review()["box"])
+        self.assertEqual(listed["review_evidence"]["sift_inliers"], 4407)
+        self.assertTrue(unlisted["needs_review"])
+        self.assertEqual(unlisted["match_method"], "page_geometry_multiscale_ncc")
+        self.assertEqual(len(result["needs_review"]), 1)
+        self.assertFalse(result["complete"])
+
+    def test_manual_review_cannot_replace_an_accepted_page(self):
+        previous = self.previous()
+        previous["records"][0]["targets"][0]["needs_review"] = False
+        with tempfile.TemporaryDirectory() as tempdir:
+            path = Path(tempdir) / "manual_reviews.jsonl"
+            path.write_text(gt.json.dumps(self.review()) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not needs_review"):
+                gt.apply_manual_reviews([previous], path)
+
+
 if __name__ == "__main__":
     unittest.main()

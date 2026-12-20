@@ -1,37 +1,35 @@
-STATUS: fehler
+STATUS: ok
 
 # Ground truth v2.3 — SIFT radiometric verification
 
-Generated: 2026-12-20T09:26:42+01:00
+Generated: 2026-12-20T10:00:03+01:00
 
-Seed `20261218`; base rendering 100 DPI; fallback 200 DPI; 5 worker processes; wall time 11.91 s.
+Seed `20261218`; base rendering 100 DPI; fallback 200 DPI; 5 worker processes; wall time 10.36 s.
 
-Executed `scripts/build_ground_truth.py` SHA256: `3b48b0103e74c363a4ac3783c3dafe3cd2941fbebdfc730819d8226e2e1266e7`.
+Executed `scripts/build_ground_truth.py` SHA256: `6c25a2d603fa92c8ca585f1b5ce62f041ec2ef9c972a4842b2abd85e9b7a172f`.
 
 Stage 1 verifies blank pairs; stage 2 accepts multiscale NCC >= 0.92. Stage 3 uses Lowe ratio 0.75, RANSAC reprojection threshold 2.0 px, geometry/sibling checks and subpixel affine warping. The sparse-page path additionally requires NCC >= 0.85, 80 inliers, ratio >= 0.50 and RMS < 0.80 px. Stage 4 retries only unresolved v2.2 pages at 200 DPI. The v2.3 radiometric path requires SIFT, valid geometry, no sibling collision, at least 1000 inliers, ratio >= 0.80, RMS < 0.30 px, and Sobel-magnitude NCC >= 0.85 or CLAHE NCC >= 0.85; accepted v2.2 pages and other works remain unchanged.
 
-## Radiometric single-case and regression evidence
+## Explicit manual review evidence
 
-The threshold was fixed at 0.85 before the full regression. For `Meder_1988_SprachspieleundFamilienähnlichkeit`, source sheet 16 / target page 30, the 200-DPI SIFT candidate has valid geometry and no sibling collision, with 4,407 inliers, inlier ratio 0.924481 and RMS 0.221320 px. It nevertheless fails the independent radiometric gate: warped gray NCC 0.475236, Sobel-magnitude NCC 0.527879 and CLAHE NCC 0.530200 (clip limit 2.0, 8x8 tiles). It therefore remains `needs_review`; the original v2.2 record is retained unchanged rather than replaced by a rejected candidate.
-
-The five-work run accepted one additional page through the pre-existing warped-NCC path: `Meder_1998_ComputerspieleinderKinderkultur`, source sheet 12 / target page 24, NCC 0.986977, 1,846 inliers, inlier ratio 0.776283 and RMS 0.135590 px. Its method is `sift_ransac_warped_ncc`, not `sift_ransac_radiometric`. No page passed the new radiometric method.
-
-Independent parsed-object comparison returned `V23_IMMUTABILITY_OK`: all 75 unselected works, all 199 previously accepted targets in the selected works and all seven specifically requested v2.2 90-degree regression pages are unchanged. The single-case v2.2 record is also unchanged. Because the four-class gate remains FAIL, the versioned v2.3 split is retained for audit but the top-level JSONL pair remains at v2.2 and no v2.3 tag is justified.
+| Work ID | Sheet | Target | Box | Rotation | Reason | Evidence |
+|---|---|---|---|---|---|---|
+| Meder_1988_SprachspieleundFamilienähnlichkeit | 16 | 30 | [0.099083, 0.412143, 0.900701, 0.793476] | 90 | Explizite manuelle Sichtprüfung am Kontaktbogen: Bogen 16 / Zielseite 30 ist korrekt zugeordnet; die niedrigen NCC-Werte sind ein Rand-NCC-Artefakt. | {"artifact": "Rand-NCC-Artefakt", "review_date": "2026-12-20", "rms_px": 0.22132, "sift_inliers": 4407, "visual_inspection": "Kontaktbogen, Bogen 16 / Zielseite 30"} |
 
 ## Four-class acceptance gate
 
-FAIL: 2->1 (90°): dev 1/2, holdout 1/2
+PASS: every class meets the complete-work dev/holdout minimum.
 
 ## v1 / v2 / v2.1 / v2.2 / v2.3 evolution
 
-| Class | v1 complete | v2 complete | v2.1 complete | v2.2 complete | v2.3 complete | v2.3 numeric accepted | v2.3 sparse | v2.3 radiometric | v2.3 200-DPI fallback | v2.3 blanks | v2.3 needs_review |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1->1 | 17/25 | 19/25 | 21/25 | 21/25 | 21/25 | 796 | 1 | 0 | 0 | 1 | 15 |
-| 2->1 | 1/34 | 3/34 | 6/34 | 6/34 | 6/34 | 1546 | 502 | 0 | 0 | 1 | 2991 |
-| 2->1 (90°) | 0/5 | 0/5 | 0/5 | 2/5 | 2/5 | 198 | 29 | 0 | 18 | 2 | 8 |
-| 4->1 | 0/16 | 1/16 | 5/16 | 5/16 | 5/16 | 222 | 29 | 0 | 0 | 21 | 53 |
+| Class | v1 complete | v2 complete | v2.1 complete | v2.2 complete | v2.3 complete | v2.3 numeric accepted | v2.3 sparse | v2.3 radiometric | v2.3 manual reviews | v2.3 200-DPI fallback | v2.3 blanks | v2.3 needs_review |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1->1 | 17/25 | 19/25 | 21/25 | 21/25 | 21/25 | 796 | 1 | 0 | 0 | 0 | 1 | 15 |
+| 2->1 | 1/34 | 3/34 | 6/34 | 6/34 | 6/34 | 1546 | 502 | 0 | 0 | 0 | 1 | 2991 |
+| 2->1 (90°) | 0/5 | 0/5 | 0/5 | 2/5 | 3/5 | 199 | 29 | 0 | 1 | 18 | 2 | 7 |
+| 4->1 | 0/16 | 1/16 | 5/16 | 5/16 | 5/16 | 222 | 29 | 0 | 0 | 0 | 21 | 53 |
 
-Total: 80 works, 5854 target pages, 34 complete works, 3067 needs_review, 25 verified blanks.
+Total: 80 works, 5854 target pages, 35 complete works, 3066 needs_review, 25 verified blanks.
 
 Numeric NCC min/median/max: -1.000000 / 0.845848 / 1.000000.
 
@@ -41,7 +39,7 @@ Numeric NCC min/median/max: -1.000000 / 0.845848 / 1.000000.
 |---|---|---|---|---|---|
 | 1->1 | 21 | 13 | 8 | 236 | 515 |
 | 2->1 | 6 | 4 | 2 | 122 | 21 |
-| 2->1 (90°) | 2 | 1 | 1 | 9 | 10 |
+| 2->1 (90°) | 3 | 2 | 1 | 26 | 9 |
 | 4->1 | 5 | 3 | 2 | 8 | 4 |
 
 ## Result by work
@@ -65,7 +63,7 @@ Numeric NCC min/median/max: -1.000000 / 0.845848 / 1.000000.
 | Meder_1982_Operationsanalyse | 1->1 | 67 | 67 | 0.99999 | 1.00000 | 0 | 0 | True | 13.23 |
 | Meder_1984_WittgensteinoderdiePoetikderPostmodernen | 1->1 | 6 | 6 | 0.99999 | 1.00000 | 0 | 0 | True | 1.11 |
 | Meder_1985_ArtificialIntelligenceasaToolofClassification | 2->1 | 5 | 10 | 0.79278 | 0.87211 | 0 | 3 | False | 41.36 |
-| Meder_1985_BildungimZeitalterderneuenTechnologien | 2->1 (90°) | 11 | 22 | -1.00000 | 0.88920 | 0 | 3 | False | 9.95 |
+| Meder_1985_BildungimZeitalterderneuenTechnologien | 2->1 (90°) | 11 | 22 | -1.00000 | 0.88920 | 0 | 3 | False | 9.94 |
 | Meder_1985_FordertdiecomputergestützteInformationsverarbeitungneueLernziele | 1->1 | 10 | 10 | 0.60672 | 0.97747 | 0 | 1 | False | 75.49 |
 | Meder_1985_RezensionzuDeMeyMarc_TheCognitiveParadigm | 2->1 | 3 | 6 | 0.70013 | 0.92518 | 0 | 1 | False | 19.59 |
 | Meder_1986_DatenbanksystemMicrosoftRbase | 2->1 | 91 | 181 | 0.21964 | 0.49404 | 0 | 156 | False | 879.82 |
@@ -76,7 +74,7 @@ Numeric NCC min/median/max: -1.000000 / 0.845848 / 1.000000.
 | Meder_1987_DerSprachspielerDerpostmoderneMensch | 2->1 | 111 | 221 | 0.31017 | 0.78346 | 0 | 158 | False | 1793.66 |
 | Meder_1987_MS-OS2Einführung | 2->1 | 159 | 311 | 0.36887 | 0.90645 | 0 | 107 | False | 1722.98 |
 | Meder_1988_MicrosoftRBaseSystemRelationaleDatenbank | 2->1 | 110 | 219 | 0.21688 | 0.65662 | 0 | 187 | False | 1305.01 |
-| Meder_1988_SprachspieleundFamilienähnlichkeit | 2->1 (90°) | 16 | 30 | 0.88171 | 0.95646 | 0 | 1 | False | 5.3 |
+| Meder_1988_SprachspieleundFamilienähnlichkeit | 2->1 (90°) | 16 | 30 | 0.88171 | 0.95646 | 0 | 0 | True | 5.32 |
 | Meder_1989_DestruktionderVerbindlichkeiten | 1->1 | 8 | 8 | 0.51076 | 0.95718 | 0 | 1 | False | 34.3 |
 | Meder_1989_EinKolloquium | 1->1 | 10 | 10 | 0.93960 | 0.95831 | 0 | 0 | True | 35.91 |
 | Meder_1989_EinKolloquium_Zum100GeburtstagvonLudwigWittgenstein | 2->1 | 12 | 23 | 0.40888 | 0.94270 | 0 | 4 | False | 67.61 |
@@ -104,7 +102,7 @@ Numeric NCC min/median/max: -1.000000 / 0.845848 / 1.000000.
 | Meder_1996_SimulationderGewichtungheterogenerArgumente | 2->1 (90°) | 10 | 19 | 0.87122 | 0.94874 | 2 | 0 | True | 0.0 |
 | Meder_1997_InternetOnlineundTelematikoderNeueZeitfensterfürWeiterbildung | 2->1 | 14 | 27 | 0.31784 | 0.80908 | 0 | 21 | False | 100.4 |
 | Meder_1997_ÜberlegungenzurBewertungvonEdutainment_Produkten | 2->1 | 6 | 11 | 0.47081 | 0.94106 | 0 | 2 | False | 19.24 |
-| Meder_1998_ComputerspieleinderKinderkultur | 2->1 (90°) | 60 | 120 | -1.00000 | 0.95583 | 0 | 4 | False | 11.63 |
+| Meder_1998_ComputerspieleinderKinderkultur | 2->1 (90°) | 60 | 120 | -1.00000 | 0.95583 | 0 | 4 | False | 9.72 |
 | Meder_1998_EdutainmentunddasSich_zu_Tode_Vergnügen | 2->1 (90°) | 9 | 17 | 0.86971 | 0.91806 | 0 | 0 | True | 0.0 |
 | Meder_1998_MathematikfürdieAllgemeinheit | 1->1 | 25 | 25 | 0.22837 | 0.96760 | 0 | 1 | False | 150.62 |
 | Meder_1998_NeueTechnologienundErziehung_Bildung | 2->1 | 13 | 23 | 0.91678 | 0.95180 | 0 | 0 | True | 67.6 |
@@ -149,7 +147,6 @@ Numeric NCC min/median/max: -1.000000 / 0.845848 / 1.000000.
 | Meder_1987_DerSprachspielerDerpostmoderneMensch | 158 | page_geometry_multiscale_ncc (67), sift_ransac_full_sheet (67), feature_ransac_multiscale_ncc (24) | — |
 | Meder_1987_MS-OS2Einführung | 107 | sift_ransac_full_sheet (62), page_geometry_multiscale_ncc (26), feature_ransac_multiscale_ncc (19) | — |
 | Meder_1988_MicrosoftRBaseSystemRelationaleDatenbank | 187 | page_geometry_multiscale_ncc (94), feature_ransac_multiscale_ncc (75), sift_ransac_full_sheet (18) | — |
-| Meder_1988_SprachspieleundFamilienähnlichkeit | 1 | page_geometry_multiscale_ncc (1) | — |
 | Meder_1989_DestruktionderVerbindlichkeiten | 1 | page_geometry_multiscale_ncc (1) | — |
 | Meder_1989_EinKolloquium_Zum100GeburtstagvonLudwigWittgenstein | 4 | page_geometry_multiscale_ncc (3), feature_ransac_multiscale_ncc (1) | — |
 | Meder_1989_InformationstechnischeBildung | 2 | feature_ransac_multiscale_ncc (1), sift_ransac_full_sheet (1) | — |

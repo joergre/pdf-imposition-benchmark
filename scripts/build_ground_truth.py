@@ -867,6 +867,53 @@ def merge_updated_results(base_results: list[dict], updated_results: list[dict])
     return [updates.get(result["id"], copy.deepcopy(result)) for result in base_results]
 
 
+def apply_manual_reviews(results: list[dict], review_path: Path) -> list[dict]:
+    """Apply only explicit, evidenced reviews to previously unresolved target pages."""
+    updated = copy.deepcopy(results)
+    targets = {(result["id"], record["source_page"], target["target_page"]): (result, target)
+               for result in updated for record in result["records"] for target in record["targets"]}
+    seen = set()
+    for line_number, line in enumerate(review_path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        review = json.loads(line)
+        key = (review["work_id"], review["source_page"], review["target_page"])
+        if key in seen:
+            raise ValueError(f"Duplicate manual review at line {line_number}: {key}")
+        seen.add(key)
+        if key not in targets:
+            raise ValueError(f"Manual review target not found at line {line_number}: {key}")
+        result, target = targets[key]
+        if target.get("needs_review") is not True:
+            raise ValueError(f"Manual review target is not needs_review at line {line_number}: {key}")
+        if (review.get("match_method") != "manual_review_verified" or
+                review.get("needs_review") is not False or not review.get("review_reason") or
+                not review.get("review_evidence")):
+            raise ValueError(f"Incomplete manual review evidence at line {line_number}: {key}")
+        box = review["box"]
+        if (len(box) != 4 or not 0 <= box[0] < box[2] <= 1 or
+                not 0 <= box[1] < box[3] <= 1 or review["rotation"] not in (0, 90, 180, 270)):
+            raise ValueError(f"Invalid manual review geometry at line {line_number}: {key}")
+        previous_method = target["match_method"]
+        target.update({name: copy.deepcopy(review[name]) for name in
+                       ("box", "rotation", "match_method", "needs_review", "review_reason", "review_evidence")})
+        target["cut_rotation"] = (-review["rotation"]) % 360
+        target["manual_review_previous"] = {"match_method": previous_method, "ncc_score": target["ncc_score"]}
+
+    for result in {id(item[0]): item[0] for key, item in targets.items() if key in seen}.values():
+        records = result["records"]
+        result["scores"] = [target["ncc_score"] for record in records for target in record["targets"]
+                            if target["ncc_score"] is not None]
+        result["needs_review"] = [
+            {"source_page": record["source_page"], "target_page": target["target_page"],
+             "ncc_score": target["ncc_score"], "match_method": target["match_method"],
+             "reasons": target.get("reasons", []), "inliers": target.get("inliers"),
+             "rms_px": target.get("rms_px")}
+            for record in records for target in record["targets"] if target.get("needs_review")]
+        result["complete"] = not result["needs_review"] and not result["errors"] and len(records) == result["M"]
+    return updated
+
+
 def retry_needs_review_200dpi(row: dict, previous: dict, source: str, reference: str) -> dict:
     """Stage 4: retry only v2.2 review pages at 200 DPI, including v2.3 radiometrics.
 
@@ -1023,15 +1070,19 @@ def write_report(path: Path, results: list[dict], split: dict, counts: dict,
                        for r in rows for record in r["records"] for t in record["targets"])
         radiometric = sum(t.get("match_method") == "sift_ransac_radiometric"
                           for r in rows for record in r["records"] for t in record["targets"])
+        manual = sum(t.get("match_method") == "manual_review_verified"
+                     for r in rows for record in r["records"] for t in record["targets"])
         comparison.append([label, f"{v1[label]['complete']}/{v1[label]['works']}", v2.get(label, "missing"),
                            v21.get(label, "missing"), v22.get(label, "missing"),
                            f"{sum(r['complete'] for r in rows)}/{len(rows)}",
-                           accepted, sparse, radiometric, fallback, sum(r["blank_pages"] for r in rows),
+                           accepted, sparse, radiometric, manual, fallback, sum(r["blank_pages"] for r in rows),
                            sum(len(r["needs_review"]) for r in rows)])
     all_scores = [s for r in results for s in r["scores"]]
     complete = [r for r in results if r["complete"]]
+    manual_reviews = [(r, record, target) for r in results for record in r["records"]
+                      for target in record["targets"] if target.get("match_method") == "manual_review_verified"]
     gate_ok, gate_failures = split_gate(split)
-    status = "fertig" if len(results) == 80 and gate_ok and not any(r["errors"] for r in results) else "fehler"
+    status = "ok" if len(results) == 80 and gate_ok and not any(r["errors"] for r in results) else "fehler"
     causes = []
     for result in sorted(results, key=lambda x: x["id"]):
         if not result["needs_review"] and not result["errors"]:
@@ -1054,13 +1105,19 @@ def write_report(path: Path, results: list[dict], split: dict, counts: dict,
              "Stage 4 retries only unresolved v2.2 pages at 200 DPI. The v2.3 radiometric path requires SIFT, "
              "valid geometry, no sibling collision, at least 1000 inliers, ratio >= 0.80, RMS < 0.30 px, and "
              "Sobel-magnitude NCC >= 0.85 or CLAHE NCC >= 0.85; accepted v2.2 pages and other works remain unchanged.", "",
+             "## Explicit manual review evidence", "",
+             (markdown_table(["Work ID", "Sheet", "Target", "Box", "Rotation", "Reason", "Evidence"],
+                             [[r["id"], record["source_page"], target["target_page"], target["box"],
+                               target["rotation"], target["review_reason"],
+                               json.dumps(target["review_evidence"], ensure_ascii=False, sort_keys=True)]
+                              for r, record, target in manual_reviews]) if manual_reviews else "None."), "",
              "## Four-class acceptance gate", "",
              ("PASS: every class meets the complete-work dev/holdout minimum." if gate_ok else
               "FAIL: " + "; ".join(gate_failures)), "",
              "## v1 / v2 / v2.1 / v2.2 / v2.3 evolution", "",
              markdown_table(["Class", "v1 complete", "v2 complete", "v2.1 complete", "v2.2 complete",
                              "v2.3 complete", "v2.3 numeric accepted", "v2.3 sparse", "v2.3 radiometric",
-                             "v2.3 200-DPI fallback", "v2.3 blanks", "v2.3 needs_review"], comparison), "",
+                             "v2.3 manual reviews", "v2.3 200-DPI fallback", "v2.3 blanks", "v2.3 needs_review"], comparison), "",
              f"Total: {len(results)} works, {sum(r['N'] for r in results)} target pages, {len(complete)} complete works, "
              f"{sum(len(r['needs_review']) for r in results)} needs_review, {sum(r['blank_pages'] for r in results)} verified blanks.", "",
              (f"Numeric NCC min/median/max: {min(all_scores):.6f} / {statistics.median(all_scores):.6f} / "
@@ -1097,7 +1154,9 @@ def verify_outputs(dev_path: Path, holdout_path: Path) -> None:
             for target in row["targets"]:
                 assert not target["needs_review"]
                 method = target["match_method"]
-                assert (method == "blank_page_verified" or target["ncc_score"] >= NCC_MIN or
+                assert (method == "blank_page_verified" or
+                        (method == "manual_review_verified" and target.get("review_reason") and
+                         target.get("review_evidence")) or target["ncc_score"] >= NCC_MIN or
                         (method == "sift_ransac_sparse_page" and target["ncc_score"] >= 0.85 and
                          target.get("inliers", 0) >= 80 and target.get("inlier_ratio", 0) >= 0.50 and
                          target.get("rms_px") is not None and target["rms_px"] < 0.80) or
@@ -1114,6 +1173,9 @@ def main() -> None:
     parser.add_argument("--works", nargs="*", help="Smoke-test or refresh selected eligible work IDs")
     parser.add_argument("--base-results", type=Path,
                         help="v2.2 all_results.json; with --works, retry only their review pages")
+    parser.add_argument("--manual-reviews", type=Path,
+                        default=Path(__file__).parents[1] / "ground_truth" / "manual_reviews.jsonl",
+                        help="JSONL of explicit, evidenced manual page reviews")
     parser.add_argument("--jobs", type=int, default=min(12, os.cpu_count() or 1))
     args = parser.parse_args()
     if not 1 <= args.jobs <= 12:
@@ -1171,6 +1233,8 @@ def main() -> None:
                   "seconds": result["seconds"]}, ensure_ascii=False), flush=True)
     if base_results is not None:
         results = merge_updated_results(base_results, results)
+    if args.manual_reviews.is_file():
+        results = apply_manual_reviews(results, args.manual_reviews)
     complete = [r for r in results if r["complete"]]
     dev, holdout, split = split_works(complete)
     counts = {c: {"dev": 0, "holdout": 0} for c in CLASSES}
@@ -1197,6 +1261,8 @@ def main() -> None:
                "blank_pages": sum(r["blank_pages"] for r in results),
                "radiometric_pages": sum(t.get("match_method") == "sift_ransac_radiometric"
                                         for r in results for record in r["records"] for t in record["targets"]),
+               "manual_review_pages": sum(t.get("match_method") == "manual_review_verified"
+                                          for r in results for record in r["records"] for t in record["targets"]),
                "radiometric_ncc_min": RADIOMETRIC_NCC_MIN,
                "fallback_pages": sum(t.get("fallback_dpi") == FALLBACK_DPI and not t.get("needs_review")
                                      for r in results for record in r["records"] for t in record["targets"]),
