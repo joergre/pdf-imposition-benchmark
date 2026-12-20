@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -147,6 +148,9 @@ def stratified_subset(rows: Sequence[dict[str, Any]], max_per_work: int | None,
 
 
 def git_commit() -> str:
+    injected = os.environ.get("BENCHMARK_COMMIT", "").strip()
+    if injected:
+        return injected
     try:
         proc = subprocess.run(("git", "rev-parse", "HEAD"), cwd=Path(__file__).parents[1],
                               check=True, capture_output=True, text=True)

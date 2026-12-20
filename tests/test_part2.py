@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 
 from benchmark_common import (SEED, append_jsonl, box_iou, inclusion_recall,  # noqa: E402
                               load_resume_keys, normalized_box, percentile,
-                              prediction_key, read_jsonl, stratified_subset)
+                              prediction_key, read_jsonl, stratified_subset, git_commit)
 from run_f0_f1 import f0_boxes, fold_cut, infer_layout  # noqa: E402
 from audit_cropbox_invariance import audit_page, select_audit_rows  # noqa: E402
 from run_f4_vlm import (DEFAULT_MODELS, ModelRequest, extract_json_object,  # noqa: E402
@@ -22,6 +22,11 @@ from run_f5_agentic import AgentState, apply_agent_action  # noqa: E402
 from evaluate_part2 import (exact_mcnemar, evaluate_rows, kendall_tau,  # noqa: E402
                             pareto_front, work_bootstrap)
 from run_f2_f3_pod import CANDIDATES, normalize_prediction_document, pod_plan  # noqa: E402
+
+
+def test_commit_hash_can_be_injected_on_exported_worker(monkeypatch):
+    monkeypatch.setenv("BENCHMARK_COMMIT", "abc123")
+    assert git_commit() == "abc123"
 
 
 def test_f0_geometry_all_classes():
