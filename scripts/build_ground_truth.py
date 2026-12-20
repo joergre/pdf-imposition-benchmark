@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build v2.2 ground truth from read-only PDF inputs.
+"""Build v2.3 ground truth from read-only PDF inputs.
 
 Required environment variables:
   BENCHMARK_CORPUS_DIR  root containing one directory per work
@@ -10,9 +10,10 @@ Optional: BENCHMARK_REPORT_DIR (defaults to BENCHMARK_OUT_DIR).
 
 The three-stage cascade verifies blank pairs, accepts multiscale NCC >= 0.92,
 then falls back to full-sheet SIFT/AKAZE + RANSAC and subpixel affine warping.
-For a targeted v2.1 update, stage 4 retries only needs_review pages at 200 DPI
-with identical geometry, sibling-collision and acceptance gates. No input PDF
-is modified; no local path is emitted into benchmark artifacts.
+Stage 4 retries only needs_review pages at 200 DPI with identical geometry and
+sibling gates. The v2.3 radiometric extension accepts only strong SIFT geometry
+plus Sobel-magnitude or CLAHE NCC >= 0.85. No input PDF is modified; no local
+path is emitted into benchmark artifacts.
 """
 from __future__ import annotations
 
@@ -38,6 +39,10 @@ SEED = 20261218
 NCC_MIN = 0.92
 DPI = 100
 FALLBACK_DPI = 200
+RADIOMETRIC_NCC_MIN = 0.85
+RADIOMETRIC_MIN_INLIERS = 1000
+RADIOMETRIC_MIN_INLIER_RATIO = 0.80
+RADIOMETRIC_MAX_RMS_PX = 0.30
 CLASSES = ("1->1", "2->1", "2->1 (90°)", "4->1")
 PER_SHEET = {"1->1": 1, "2->1": 2, "2->1 (90°)": 2, "4->1": 4}
 FINE_GRID = (0.96, 0.98, 1.0, 1.02, 1.04)
@@ -293,6 +298,20 @@ def normalized_ncc(first: np.ndarray, second: np.ndarray, mask: np.ndarray | Non
     return float(np.dot(a, b) / denominator) if denominator > 1e-12 else -1.0
 
 
+def radiometric_ncc(source: np.ndarray, warped: np.ndarray, valid: np.ndarray) -> dict:
+    """Compare aligned images by Sobel magnitude and locally equalized intensity."""
+    if source.shape != warped.shape or source.shape != valid.shape or min(source.shape) < 2:
+        return {"gradient_ncc": -1.0, "clahe_ncc": -1.0}
+    source_x = cv2.Sobel(source, cv2.CV_64F, 1, 0, ksize=3)
+    source_y = cv2.Sobel(source, cv2.CV_64F, 0, 1, ksize=3)
+    warped_x = cv2.Sobel(warped, cv2.CV_64F, 1, 0, ksize=3)
+    warped_y = cv2.Sobel(warped, cv2.CV_64F, 0, 1, ksize=3)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    return {"gradient_ncc": normalized_ncc(cv2.magnitude(source_x, source_y),
+                                           cv2.magnitude(warped_x, warped_y), valid),
+            "clahe_ncc": normalized_ncc(clahe.apply(source), clahe.apply(warped), valid)}
+
+
 def sift_acceptance_method(result: dict) -> str | None:
     """Apply the two disjoint v2.1 acceptance paths exactly at their boundaries."""
     inliers = result.get("inliers", 0)
@@ -308,6 +327,21 @@ def sift_acceptance_method(result: dict) -> str | None:
     return None
 
 
+def sift_ransac_radiometric_method(result: dict) -> str | None:
+    """Accept radiometric evidence only after the strict SIFT geometry gates."""
+    rms = result.get("rms_px")
+    scores = [result.get("gradient_ncc"), result.get("clahe_ncc")]
+    radiometric_ok = any(isinstance(score, (int, float)) and math.isfinite(score) and
+                         score >= RADIOMETRIC_NCC_MIN for score in scores)
+    if (result.get("feature_detector") == "SIFT" and result.get("valid") is True and
+            "sibling_collision" not in result.get("reasons", []) and
+            result.get("inliers", 0) >= RADIOMETRIC_MIN_INLIERS and
+            result.get("inlier_ratio", 0.0) >= RADIOMETRIC_MIN_INLIER_RATIO and
+            rms is not None and rms < RADIOMETRIC_MAX_RMS_PX and radiometric_ok):
+        return "sift_ransac_radiometric"
+    return None
+
+
 def _full_resolution_matrix(matrix: np.ndarray, source_factor: float, target_factor: float) -> np.ndarray:
     full = np.asarray(matrix, dtype=np.float64).copy()
     full[:, :2] *= source_factor / target_factor
@@ -317,11 +351,13 @@ def _full_resolution_matrix(matrix: np.ndarray, source_factor: float, target_fac
 
 def sift_ransac_full_sheet(source: np.ndarray, target: np.ndarray, *, rotations: tuple[int, ...],
                            sibling_boxes: list[list[float]] | None = None,
-                           feature_cache: dict | None = None, match_only: bool = False) -> dict | None:
+                           feature_cache: dict | None = None, match_only: bool = False,
+                           allow_radiometric: bool = False) -> dict | None:
     """Match a target against a full sheet and validate a subpixel affine warp.
 
     SIFT is tried over every requested orthogonal orientation. AKAZE is a fallback
-    for low-contrast pages where SIFT cannot produce an accepted candidate.
+    for low-contrast pages where SIFT cannot produce an accepted candidate. The
+    radiometric extension is opt-in for the 200-DPI review retry only.
     """
     if np.std(source) < 1e-6 or np.std(target) < 1e-6:
         return None
@@ -411,6 +447,13 @@ def sift_ransac_full_sheet(source: np.ndarray, target: np.ndarray, *, rotations:
             if not collision_clear:
                 candidate["reasons"] = candidate["reasons"] + ["sibling_collision"]
             method = sift_acceptance_method(candidate) if collision_clear else None
+            if (method is None and allow_radiometric and collision_clear and detector_name == "SIFT" and
+                    inliers >= RADIOMETRIC_MIN_INLIERS and
+                    candidate["inlier_ratio"] >= RADIOMETRIC_MIN_INLIER_RATIO and
+                    rms is not None and rms < RADIOMETRIC_MAX_RMS_PX):
+                candidate.update(radiometric_ncc(source[y0:y1, x0:x1], warped[y0:y1, x0:x1],
+                                                 valid[y0:y1, x0:x1]))
+                method = sift_ransac_radiometric_method(candidate)
             candidate["match_method"] = method or "sift_ransac_full_sheet"
             candidate["needs_review"] = method is None
             if detector_best is None or (not candidate["needs_review"], ncc, inliers) > (
@@ -825,7 +868,7 @@ def merge_updated_results(base_results: list[dict], updated_results: list[dict])
 
 
 def retry_needs_review_200dpi(row: dict, previous: dict, source: str, reference: str) -> dict:
-    """Stage 4: retry only v2.1 review pages at 200 DPI with the unchanged SIFT gates.
+    """Stage 4: retry only v2.2 review pages at 200 DPI, including v2.3 radiometrics.
 
     Accepted pages and unresolved review records are copied verbatim. No stage 1--3
     result is recomputed, so the fallback cannot perturb an already accepted page.
@@ -855,7 +898,7 @@ def retry_needs_review_200dpi(row: dict, previous: dict, source: str, reference:
                                 if other is not target and other.get("box")]
                     fallback = sift_ransac_full_sheet(
                         gray_cache[source_index], target_gray, rotations=rotations_for(match_class),
-                        sibling_boxes=siblings, feature_cache=feature_cache)
+                        sibling_boxes=siblings, feature_cache=feature_cache, allow_radiometric=True)
                     if fallback is None or fallback["needs_review"]:
                         continue
                     facts = page_facts(source_doc[source_index], target_page)
@@ -952,11 +995,23 @@ def v21_complete_stats() -> dict:
     return result
 
 
+def v22_complete_stats() -> dict:
+    """Read the immutable v2.2 per-class complete-work counts."""
+    report = Path(__file__).parents[1] / "reports" / "2026-12-20_ground_truth_report_v2_2.md"
+    result = {}
+    for line in report.read_text(encoding="utf-8").splitlines():
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) == 10 and cells[0] in CLASSES:
+            result[cells[0]] = cells[4]
+    return result
+
+
 def write_report(path: Path, results: list[dict], split: dict, counts: dict,
                  inventory: dict, wall_seconds: float, jobs: int) -> None:
     v1 = v1_class_stats(inventory)
     v2 = v2_complete_stats()
     v21 = v21_complete_stats()
+    v22 = v22_complete_stats()
     comparison = []
     for label in CLASSES:
         rows = [r for r in results if r["class"] == label]
@@ -966,9 +1021,12 @@ def write_report(path: Path, results: list[dict], split: dict, counts: dict,
                      for r in rows for record in r["records"] for t in record["targets"])
         fallback = sum(t.get("fallback_dpi") == FALLBACK_DPI and not t.get("needs_review")
                        for r in rows for record in r["records"] for t in record["targets"])
+        radiometric = sum(t.get("match_method") == "sift_ransac_radiometric"
+                          for r in rows for record in r["records"] for t in record["targets"])
         comparison.append([label, f"{v1[label]['complete']}/{v1[label]['works']}", v2.get(label, "missing"),
-                           v21.get(label, "missing"), f"{sum(r['complete'] for r in rows)}/{len(rows)}",
-                           accepted, sparse, fallback, sum(r["blank_pages"] for r in rows),
+                           v21.get(label, "missing"), v22.get(label, "missing"),
+                           f"{sum(r['complete'] for r in rows)}/{len(rows)}",
+                           accepted, sparse, radiometric, fallback, sum(r["blank_pages"] for r in rows),
                            sum(len(r["needs_review"]) for r in rows)])
     all_scores = [s for r in results for s in r["scores"]]
     complete = [r for r in results if r["complete"]]
@@ -986,21 +1044,23 @@ def write_report(path: Path, results: list[dict], split: dict, counts: dict,
                        ", ".join(f"{name} ({count})" for name, count in top) or "—",
                        "; ".join(result["errors"]) or "—"])
     script_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    lines = [f"STATUS: {status}", "", "# Ground truth v2.2 — targeted 200-DPI SIFT fallback", "",
+    lines = [f"STATUS: {status}", "", "# Ground truth v2.3 — SIFT radiometric verification", "",
              f"Generated: {dt.datetime.now().astimezone().isoformat(timespec='seconds')}", "",
              f"Seed `{SEED}`; base rendering {DPI} DPI; fallback {FALLBACK_DPI} DPI; {jobs} worker processes; wall time {wall_seconds:.2f} s.", "",
              f"Executed `scripts/build_ground_truth.py` SHA256: `{script_sha256}`.", "",
              "Stage 1 verifies blank pairs; stage 2 accepts multiscale NCC >= 0.92. Stage 3 uses Lowe ratio "
              "0.75, RANSAC reprojection threshold 2.0 px, geometry/sibling checks and subpixel affine warping. "
              "The sparse-page path additionally requires NCC >= 0.85, 80 inliers, ratio >= 0.50 and RMS < 0.80 px. "
-             "Stage 4 retries only v2.1 needs_review pages at 200 DPI with identical gates; accepted and other works remain unchanged.", "",
+             "Stage 4 retries only unresolved v2.2 pages at 200 DPI. The v2.3 radiometric path requires SIFT, "
+             "valid geometry, no sibling collision, at least 1000 inliers, ratio >= 0.80, RMS < 0.30 px, and "
+             "Sobel-magnitude NCC >= 0.85 or CLAHE NCC >= 0.85; accepted v2.2 pages and other works remain unchanged.", "",
              "## Four-class acceptance gate", "",
              ("PASS: every class meets the complete-work dev/holdout minimum." if gate_ok else
               "FAIL: " + "; ".join(gate_failures)), "",
-             "## v1 / v2 / v2.1 / v2.2 evolution", "",
+             "## v1 / v2 / v2.1 / v2.2 / v2.3 evolution", "",
              markdown_table(["Class", "v1 complete", "v2 complete", "v2.1 complete", "v2.2 complete",
-                             "v2.2 numeric accepted", "v2.2 sparse", "v2.2 200-DPI fallback",
-                             "v2.2 blanks", "v2.2 needs_review"], comparison), "",
+                             "v2.3 complete", "v2.3 numeric accepted", "v2.3 sparse", "v2.3 radiometric",
+                             "v2.3 200-DPI fallback", "v2.3 blanks", "v2.3 needs_review"], comparison), "",
              f"Total: {len(results)} works, {sum(r['N'] for r in results)} target pages, {len(complete)} complete works, "
              f"{sum(len(r['needs_review']) for r in results)} needs_review, {sum(r['blank_pages'] for r in results)} verified blanks.", "",
              (f"Numeric NCC min/median/max: {min(all_scores):.6f} / {statistics.median(all_scores):.6f} / "
@@ -1040,18 +1100,20 @@ def verify_outputs(dev_path: Path, holdout_path: Path) -> None:
                 assert (method == "blank_page_verified" or target["ncc_score"] >= NCC_MIN or
                         (method == "sift_ransac_sparse_page" and target["ncc_score"] >= 0.85 and
                          target.get("inliers", 0) >= 80 and target.get("inlier_ratio", 0) >= 0.50 and
-                         target.get("rms_px") is not None and target["rms_px"] < 0.80))
+                         target.get("rms_px") is not None and target["rms_px"] < 0.80) or
+                        (method == "sift_ransac_radiometric" and
+                         sift_ransac_radiometric_method(target) == method))
                 assert target["rotation"] in (0, 90, 180, 270)
                 box = target["box"]
                 assert len(box) == 4 and 0 <= box[0] < box[2] <= 1.000001 and 0 <= box[1] < box[3] <= 1.000001
-    print("V22_VERIFY_OK " + json.dumps({p.name: len(p.read_text().splitlines()) for p in (dev_path, holdout_path)}))
+    print("V23_VERIFY_OK " + json.dumps({p.name: len(p.read_text().splitlines()) for p in (dev_path, holdout_path)}))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--works", nargs="*", help="Smoke-test or refresh selected eligible work IDs")
     parser.add_argument("--base-results", type=Path,
-                        help="v2.1 all_results.json; with --works, retry only their review pages")
+                        help="v2.2 all_results.json; with --works, retry only their review pages")
     parser.add_argument("--jobs", type=int, default=min(12, os.cpu_count() or 1))
     args = parser.parse_args()
     if not 1 <= args.jobs <= 12:
@@ -1121,8 +1183,8 @@ def main() -> None:
     n_dev = write_jsonl(dev_path, results, dev)
     n_holdout = write_jsonl(holdout_path, results, holdout)
     wall_seconds = time.monotonic() - wall_started
-    report_path = report_dir / ("ground_truth_report_v2_2_smoke.md" if smoke else
-                                "2026-12-20_ground_truth_report_v2_2.md")
+    report_path = report_dir / ("ground_truth_report_v2_3_smoke.md" if smoke else
+                                "2026-12-20_ground_truth_report_v2_3.md")
     write_report(report_path, results, split, counts, inventory, wall_seconds, args.jobs)
     verify_outputs(dev_path, holdout_path)
     gate_ok, gate_failures = split_gate(split)
@@ -1133,13 +1195,16 @@ def main() -> None:
                "numeric_accepted": sum(not t.get("needs_review") and t.get("ncc_score") is not None
                                        for r in results for record in r["records"] for t in record["targets"]),
                "blank_pages": sum(r["blank_pages"] for r in results),
+               "radiometric_pages": sum(t.get("match_method") == "sift_ransac_radiometric"
+                                        for r in results for record in r["records"] for t in record["targets"]),
+               "radiometric_ncc_min": RADIOMETRIC_NCC_MIN,
                "fallback_pages": sum(t.get("fallback_dpi") == FALLBACK_DPI and not t.get("needs_review")
                                      for r in results for record in r["records"] for t in record["targets"]),
                "needs_review": sum(len(r["needs_review"]) for r in results),
                "dev_rows": n_dev, "holdout_rows": n_holdout, "split": split}
     (out / f"run_summary{suffix}.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     (out / f"all_results{suffix}.json").write_text(json.dumps(results, ensure_ascii=False) + "\n")
-    print("V22_SUMMARY " + json.dumps({k: v for k, v in summary.items() if k != "split"}, ensure_ascii=False), flush=True)
+    print("V23_SUMMARY " + json.dumps({k: v for k, v in summary.items() if k != "split"}, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":
