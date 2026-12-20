@@ -159,3 +159,11 @@
 - Gate: **PASS** for all four classes. Complete-work dev/holdout counts are `1->1` 13/8, `2->1` 4/2, `2->1 (90°)` **2/1**, `4->1` 3/2. The rotated class now meets its explicit three-work exception; top-level JSONL files were promoted to the v2.3 pair.
 - Verification: `V23_VERIFY_OK {"ground_truth_dev.jsonl": 392, "ground_truth_holdout.jsonl": 549}`. Independent comparison returned `V23_MANUAL_IMMUTABILITY_OK`: all 75 unselected works and 200 previously accepted targets in selected works are verbatim unchanged. Historical v2/v2.1/v2.2 SHA-256 values remained unchanged.
 - Backups: repository-local ignored `*.bak-2026-12-20-manual` copies were made before changes to the script, test, report, log, top-level pair and versioned v2.3 artifacts.
+
+## 2026-12-20T10:46:34+01:00 — reproducible test PDF stack documentation
+- Base: tag `v0.2.2-ground-truth`, commit `7b106a265acc14f4b457f6f83b0f5a67a2a260df`; no ground-truth input changed.
+- Added `docs/test_pdf_stack.md`: exact four-class scope, exclusions, export hashes, 35-work gate table, per-page automatic stages and the single explicit manual-review override.
+- Programmatic verification: 80 corpus works / 5,854 targets; 35 gate works; dev 392 rows / 461 targets; holdout 549 rows / 587 targets; stages v2=957, v2.1=83, v2.2=7, v2.3 radiometric=0, manual=1; all 35 table rows match manifest and split exports.
+- Public-link coverage: 32/35 gate works have a manifest-provided `lerndorf.univie.ac.at` URL; the remaining three are explicitly marked as missing, never guessed.
+- Verification: `python3 scripts/check_repo_hygiene.py` returned `REPO HYGIENE: OK (45 files, 0 violations)` before this log entry; the final check is rerun after the append.
+- Backup: `logs/LAB_LOG.md.bak-2026-12-20-test-pdf-stack` (ignored local backup, SHA-256 matched the pre-edit log).
