@@ -34,6 +34,158 @@ import render_comparison_figure  # noqa: E402
 import build_morning_pack  # noqa: E402
 
 
+@pytest.mark.parametrize("shadow", [False, True], ids=["white_gutter", "fold_shadow"])
+def test_f6_asymmetric_two_up_split_uses_gutter_not_midpoint(shadow):
+    import run_f6_cascade
+
+    image = np.full((200, 200), 255, dtype=np.uint8)
+    for y in range(20, 180, 8):
+        image[y:y + 3, 16:110] = 0
+        image[y:y + 3, 136:190] = 0
+    if shadow:
+        image[10:190, 120:126] = 90
+    targets = [{"target_page": 1, "cut_rotation": 0, "rotation": 0},
+               {"target_page": 2, "cut_rotation": 0, "rotation": 0}]
+
+    result = run_f6_cascade.cascade_geometry(image, "2->1", targets)
+
+    assert result["split_axes"]["x"] == pytest.approx(0.615, abs=0.005)
+    assert result["predictions"][0]["box"] == [0.0, 0.0, result["split_axes"]["x"], 1.0]
+    assert result["predictions"][1]["box"] == [result["split_axes"]["x"], 0.0, 1.0, 1.0]
+    assert result["abstained"] is False and result["quarantined"] is False
+
+
+def test_f6_ink_gate_quarantines_text_but_not_homogeneous_fold_shadow():
+    import run_f6_cascade
+
+    geometry = {"class": "2->1", "split_axes": {"x": 0.5},
+                "predictions": [{"target_page": 1, "box": [0.0, 0.0, 0.5, 1.0]}]}
+    shadow = np.full((200, 200), 255, dtype=np.uint8)
+    shadow[10:190, 97:103] = 70
+    assert run_f6_cascade.apply_ink_veto(shadow, geometry)["quarantined"] is False
+
+    text = np.full((200, 200), 255, dtype=np.uint8)
+    for y in range(20, 180, 8):
+        text[y:y + 3, 80:120] = 0
+    result = run_f6_cascade.apply_ink_veto(text, geometry)
+    assert result["abstained"] is True
+    assert result["quarantined"] is True
+    assert result["abstain_reason"] == "ink_collision_gate"
+    assert result["predictions"] == []
+
+
+def test_f6_topology_schema_is_compact_and_rejects_boxes():
+    import run_f6_cascade
+
+    parsed = run_f6_cascade.parse_topology_response(
+        '{"split_class":"2->1_rot90","page_rotations":[90,90],"reading_order":[7,8]}')
+    assert parsed["split_class"] == "2->1_rot90"
+    assert parsed["targets"] == [
+        {"target_page": 7, "cut_rotation": 270, "rotation": 90},
+        {"target_page": 8, "cut_rotation": 270, "rotation": 90},
+    ]
+    with pytest.raises(run_f6_cascade.TopologySchemaError):
+        run_f6_cascade.parse_topology_response(
+            '{"split_class":"2->1","page_rotations":[0,0],"reading_order":[1,2],"box":[0,0,1,1]}')
+
+
+def test_f6_offline_topology_jsonl_recomputes_one_up_and_keeps_abstentions(tmp_path):
+    import run_f6_cascade
+    from PIL import Image
+
+    image_dir = tmp_path / "images"
+    image_dir.mkdir()
+    Image.new("L", (200, 200), 255).save(image_dir / "work_p0001.png")
+    Image.new("L", (200, 200), 255).save(image_dir / "work_p0002.png")
+    ground_truth = tmp_path / "gt.jsonl"
+    rows = [
+        {"class": "1->1", "work_id": "work", "source_page": page, "quell_pdf_sha256": "unused",
+         "targets": [{"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+        for page in (1, 2)
+    ]
+    ground_truth.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    topology = tmp_path / "topology.jsonl"
+    topology.write_text("".join(json.dumps(row) + "\n" for row in [
+        {"work_id": "work", "source_page": 1, "model": "source-vlm", "thinking": False,
+         "predictions": [{"target_page": 1, "box": [0.2, 0.2, 0.4, 0.4],
+                          "cut_rotation": 0, "rotation": 0}]},
+        {"work_id": "work", "source_page": 2, "model": "source-vlm", "thinking": False,
+         "abstained": True, "abstain_reason": "model abstained", "predictions": []},
+    ]), encoding="utf-8")
+    output = tmp_path / "f6.jsonl"
+
+    assert run_f6_cascade.main(["--ground-truth", str(ground_truth), "--corpus-dir", str(tmp_path),
+                                "--output", str(output), "--image-dir", str(image_dir),
+                                "--topo-source", "jsonl", "--topology-jsonl", str(topology)]) == 0
+    records = read_jsonl(output)
+    assert records[0]["method"] == "F6" and records[0]["model"] == "source-vlm"
+    assert records[0]["predictions"][0]["box"] == [0.0, 0.0, 1.0, 1.0]
+    assert records[0]["abstained"] is False and records[0]["quarantined"] is False
+    assert records[1]["abstained"] is True and records[1]["predictions"] == []
+    assert records[1]["abstain_reason"] == "model abstained"
+
+
+def test_f6_offline_topology_keeps_two_up_class_for_blank_slot():
+    import run_f6_cascade
+
+    topology = run_f6_cascade.topology_from_record({
+        "class": "2->1", "work_id": "w", "source_page": 1,
+        "predictions": [{"target_page": 7, "box": [0.1, 0.0, 0.5, 1.0],
+                         "cut_rotation": 0, "rotation": 0}],
+    })
+    image = np.full((200, 200), 255, dtype=np.uint8)
+    for y in range(20, 180, 8):
+        image[y:y + 3, 16:110] = 0
+        image[y:y + 3, 136:190] = 0
+
+    result = run_f6_cascade.cascade_geometry(image, topology["split_class"], topology["targets"])
+
+    assert topology["split_class"] == "2->1"
+    assert len(result["predictions"]) == 1
+    assert result["predictions"][0]["box"] == [0.0, 0.0, result["split_axes"]["x"], 1.0]
+
+
+def test_f6_blank_second_slot_uses_centered_page_geometry():
+    import run_f6_cascade
+
+    image = np.full((200, 200), 255, dtype=np.uint8)
+    for y in range(20, 180, 8):
+        image[y:y + 3, 40:110] = 0
+    targets = [{"target_page": 7, "cut_rotation": 0, "rotation": 0}]
+
+    result = run_f6_cascade.cascade_geometry(image, "2->1", targets)
+
+    assert result["split_axes"]["x"] == pytest.approx(0.625, abs=0.005)
+    assert result["predictions"] == [{
+        "target_page": 7, "box": [0.0, 0.0, result["split_axes"]["x"], 1.0],
+        "rotation": 0, "cut_rotation": 0, "abstain": False,
+    }]
+
+
+def test_f6_vlm_schema_error_is_quarantined(tmp_path, monkeypatch):
+    import run_f6_cascade
+
+    ground_truth = _f4_cli_fixture(tmp_path)
+    monkeypatch.setattr(run_f6_cascade, "resolve_provider",
+                        lambda *args, **kwargs: run_f6_cascade.ModelSpec(
+                            "local", "test-model", "http://test.invalid/v1", ""))
+    monkeypatch.setattr(run_f6_cascade, "resolve_served_local_model", lambda spec: spec)
+    monkeypatch.setattr(run_f6_cascade, "request_chat", lambda request, messages: {
+        "content": '{"split_class":"1->1","page_rotations":[0],"reading_order":[1],"box":[0,0,1,1]}',
+        "latency_seconds": 0.1, "usage": {}, "http_status": 200, "finish_reason": "stop",
+        "reasoning_content": "",
+    })
+    output = tmp_path / "f6-vlm.jsonl"
+
+    assert run_f6_cascade.main(["--ground-truth", str(ground_truth), "--corpus-dir", str(tmp_path),
+                                "--output", str(output), "--topo-source", "vlm", "--provider", "local",
+                                "--model", "test-model", "--no-vlm-ruler"]) == 0
+    record = read_jsonl(output)[0]
+    assert record["abstained"] is True and record["quarantined"] is True
+    assert record["abstain_reason"] == "vlm_schema_error"
+    assert record["predictions"] == []
+
+
 def test_commit_hash_can_be_injected_on_exported_worker(monkeypatch):
     monkeypatch.setenv("BENCHMARK_COMMIT", "abc123")
     assert git_commit() == "abc123"
@@ -756,6 +908,52 @@ def test_comparison_figure_is_a_300_dpi_png(tmp_path):
         assert result.format == "PNG"
         assert result.info["dpi"] == pytest.approx((300, 300), abs=0.1)
         assert result.width >= 3000
+
+
+def test_f6_comparison_mode_uses_pinned_examples_and_adaptive_boxes(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    from PIL import Image
+
+    examples = [
+        ("Meder_1982_DieResultatederUntersuchung", "1->1",
+         [[0, 0, 1, 1]], [[0, 0, 1, 1]]),
+        ("Meder_1986_TypologischeKlassifikation", "2->1",
+         [[0, 0, 0.5, 1], [0.5, 0, 1, 1]], [[0, 0, 0.615, 1], [0.615, 0, 1, 1]]),
+        ("Meder_1978_Gegenstandsbereich", "4->1",
+         [[0, 0, 0.5, 0.5], [0.5, 0, 1, 0.5], [0, 0.5, 0.5, 1], [0.5, 0.5, 1, 1]],
+         [[0, 0, 0.6, 0.4], [0.6, 0, 1, 0.4], [0, 0.4, 0.6, 1], [0.6, 0.4, 1, 1]]),
+    ]
+    ground_truth, f4b_rows, f6_rows = [], [], []
+    for work_id, class_name, rigid_boxes, adaptive_boxes in examples:
+        document = fitz.open()
+        page = document.new_page(width=200, height=300)
+        page.insert_text((50, 100), "example")
+        document.save(tmp_path / f"{work_id}.pdf")
+        document.close()
+        ground_truth.append({
+            "work_id": work_id, "source_page": 1, "class": class_name,
+            "quell_pdf_sha256": hashlib.sha256((tmp_path / f"{work_id}.pdf").read_bytes()).hexdigest(),
+            "targets": [{"target_page": index + 1, "box": box, "cut_rotation": 0, "rotation": 0}
+                        for index, box in enumerate(rigid_boxes)],
+        })
+        for rows, boxes in ((f4b_rows, rigid_boxes), (f6_rows, adaptive_boxes)):
+            rows.append({"work_id": work_id, "source_page": 1, "predictions": [
+                {"target_page": index + 1, "box": box, "cut_rotation": 0, "rotation": 0}
+                for index, box in enumerate(boxes)]})
+    for name, rows in (("gt", ground_truth), ("f4b", f4b_rows), ("f6", f6_rows)):
+        (tmp_path / f"{name}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows),
+                                                encoding="utf-8")
+    selected = render_comparison_figure.select_f6_examples(ground_truth, f4b_rows, f6_rows)
+    assert [example["truth"]["work_id"] for example in selected] == [item[0] for item in examples]
+    output = tmp_path / "f6-examples.png"
+    assert render_comparison_figure.main([
+        "--mode", "f4b_vs_f6", "--ground-truth", str(tmp_path / "gt.jsonl"),
+        "--corpus-dir", str(tmp_path), "--f4b-jsonl", str(tmp_path / "f4b.jsonl"),
+        "--f6-jsonl", str(tmp_path / "f6.jsonl"), "--output-png", str(output)]) == 0
+    with Image.open(output) as result:
+        assert result.format == "PNG"
+        assert result.info["dpi"] == pytest.approx((300, 300), abs=0.1)
+        assert result.size == (4500, 2200)
 
 
 def test_morning_pack_consolidates_metrics_on_exact_subset_intersection(tmp_path):
