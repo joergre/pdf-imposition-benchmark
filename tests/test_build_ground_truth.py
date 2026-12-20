@@ -28,6 +28,23 @@ class GroundTruthV1Tests(unittest.TestCase):
         self.assertEqual(holdout1, holdout2)
         self.assertFalse(dev1 & holdout1)
         self.assertEqual(len(dev1 | holdout1), 20)
+    def test_global_fallback_requires_best_coarse_match_ahead(self):
+        current_best = [(0, 0, {"ncc_score": 0.90}), (1, 0, {"ncc_score": 0.80})]
+        ahead_best = [(0, 0, {"ncc_score": 0.20}), (1, 0, {"ncc_score": 0.80})]
+        self.assertFalse(gt.global_fallback_needed(current_best, slot=0, target_number=1))
+        self.assertTrue(gt.global_fallback_needed(ahead_best, slot=0, target_number=1))
+        self.assertTrue(gt.global_fallback_needed(current_best, slot=0, target_number=0))
+
+    def test_four_class_gate_and_three_work_rotated_exception(self):
+        rows = [{"id": f"{label}-{i}", "class": label} for label in gt.CLASSES for i in range(5)]
+        _, _, detail = gt.split_works(rows)
+        self.assertTrue(gt.split_gate(detail)[0])
+        rotated_three = [r for r in rows if r["class"] != "2->1 (90°)"]
+        rotated_three += [{"id": f"rot-{i}", "class": "2->1 (90°)"} for i in range(3)]
+        _, _, detail = gt.split_works(rotated_three)
+        self.assertTrue(gt.split_gate(detail)[0])
+        _, _, detail = gt.split_works([r for r in rotated_three if r["id"] != "rot-2"])
+        self.assertFalse(gt.split_gate(detail)[0])
 
 
 class GroundTruthV2Tests(unittest.TestCase):

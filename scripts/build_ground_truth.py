@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build v2 multi-scale ground truth from read-only PDF inputs.
+"""Build v2.1 ground truth from read-only PDF inputs.
 
 Required environment variables:
   BENCHMARK_CORPUS_DIR  root containing one directory per work
@@ -8,9 +8,8 @@ Required environment variables:
   BENCHMARK_INVENTORY   baseline audit inventory JSON
 Optional: BENCHMARK_REPORT_DIR (defaults to BENCHMARK_OUT_DIR).
 
-The matcher uses page geometry, AKAZE + RANSAC affine estimation and a fine
-anisotropic multi-scale grid. Acceptance remains TM_CCOEFF_NORMED >= 0.92.
-Verified blank pairs carry no fabricated NCC and are marked blank_page_verified.
+The three-stage cascade verifies blank pairs, accepts multiscale NCC >= 0.92,
+then falls back to full-sheet SIFT/AKAZE + RANSAC and subpixel affine warping.
 No input PDF is modified; no local path is emitted into benchmark artifacts.
 """
 from __future__ import annotations
@@ -18,6 +17,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -224,6 +224,213 @@ def feature_scale_akaze_ransac(source: np.ndarray, target: np.ndarray) -> dict |
             "feature_detector": detector_name, "affine_target_to_source": full_matrix.tolist()}
 
 
+def box_iou(first: list[float], second: list[float]) -> float:
+    """Intersection over union for two normalized axis-aligned boxes."""
+    intersection = (max(0.0, min(first[2], second[2]) - max(first[0], second[0])) *
+                    max(0.0, min(first[3], second[3]) - max(first[1], second[1])))
+    first_area = max(0.0, first[2] - first[0]) * max(0.0, first[3] - first[1])
+    second_area = max(0.0, second[2] - second[0]) * max(0.0, second[3] - second[1])
+    union = first_area + second_area - intersection
+    return intersection / union if union > 0 else 0.0
+
+
+def sibling_boxes_clear(box: list[float], siblings: list[list[float]]) -> bool:
+    return all(box_iou(box, sibling) < 0.25 for sibling in siblings)
+
+
+def geometry_sanity(matrix: np.ndarray, target_shape: tuple[int, int],
+                    source_shape: tuple[int, int]) -> dict:
+    """Check the v2.1 affine gates and return the clipped projected box."""
+    linear = np.asarray(matrix, dtype=np.float64)[:, :2]
+    determinant = float(np.linalg.det(linear))
+    sx = float(np.linalg.norm(linear[:, 0]))
+    sy = float(np.linalg.norm(linear[:, 1]))
+    angle = float(math.degrees(math.atan2(linear[1, 0], linear[0, 0])))
+    reasons = []
+    if not math.isfinite(determinant) or determinant <= 0:
+        reasons.append("reflection_or_singular")
+    if sx <= 0 or sy <= 0 or abs(math.log(sx / sy)) >= 0.08:
+        reasons.append("anisotropic_scale")
+    if abs(angle) > 4.0:
+        reasons.append("residual_deskew")
+    th, tw = target_shape
+    corners = np.float32([[[0.0, 0.0]], [[tw, 0.0]], [[tw, th]], [[0.0, th]]])
+    projected = cv2.transform(corners, np.asarray(matrix, dtype=np.float64)).reshape(-1, 2)
+    sh, sw = source_shape
+    normalized = [float(projected[:, 0].min() / sw), float(projected[:, 1].min() / sh),
+                  float(projected[:, 0].max() / sw), float(projected[:, 1].max() / sh)]
+    if any(not math.isfinite(value) for value in normalized):
+        reasons.append("nonfinite_box")
+    if normalized[0] < -0.03 or normalized[1] < -0.03 or normalized[2] > 1.03 or normalized[3] > 1.03:
+        reasons.append("projected_box_outside_tolerance")
+    box = [min(1.0, max(0.0, value)) for value in normalized]
+    if not (box[0] < box[2] and box[1] < box[3]):
+        reasons.append("empty_box")
+    return {"valid": not reasons, "reasons": reasons, "box": box,
+            "scale_xy": [sx, sy], "residual_deskew_degrees": angle,
+            "determinant": determinant}
+
+
+def normalized_ncc(first: np.ndarray, second: np.ndarray, mask: np.ndarray | None = None) -> float:
+    if first.shape != second.shape or min(first.shape) < 2:
+        return -1.0
+    a = first.astype(np.float64)
+    b = second.astype(np.float64)
+    if mask is not None:
+        valid = mask > 0
+        if int(valid.sum()) < 2:
+            return -1.0
+        a, b = a[valid], b[valid]
+    else:
+        a, b = a.ravel(), b.ravel()
+    a -= a.mean()
+    b -= b.mean()
+    denominator = float(np.sqrt(np.dot(a, a) * np.dot(b, b)))
+    return float(np.dot(a, b) / denominator) if denominator > 1e-12 else -1.0
+
+
+def sift_acceptance_method(result: dict) -> str | None:
+    """Apply the two disjoint v2.1 acceptance paths exactly at their boundaries."""
+    inliers = result.get("inliers", 0)
+    rms = result.get("rms_px")
+    ratio = result.get("inlier_ratio", 0.0)
+    ncc = result.get("ncc_warped", -1.0)
+    if rms is None:
+        return None
+    if inliers >= 40 and rms < 1.5 and ncc >= NCC_MIN:
+        return "sift_ransac_warped_ncc"
+    if 0.85 <= ncc < NCC_MIN and inliers >= 80 and ratio >= 0.50 and rms < 0.80:
+        return "sift_ransac_sparse_page"
+    return None
+
+
+def _full_resolution_matrix(matrix: np.ndarray, source_factor: float, target_factor: float) -> np.ndarray:
+    full = np.asarray(matrix, dtype=np.float64).copy()
+    full[:, :2] *= source_factor / target_factor
+    full[:, 2] *= source_factor
+    return full
+
+
+def sift_ransac_full_sheet(source: np.ndarray, target: np.ndarray, *, rotations: tuple[int, ...],
+                           sibling_boxes: list[list[float]] | None = None,
+                           feature_cache: dict | None = None, match_only: bool = False) -> dict | None:
+    """Match a target against a full sheet and validate a subpixel affine warp.
+
+    SIFT is tried over every requested orthogonal orientation. AKAZE is a fallback
+    for low-contrast pages where SIFT cannot produce an accepted candidate.
+    """
+    if np.std(source) < 1e-6 or np.std(target) < 1e-6:
+        return None
+    source_small, source_factor = _feature_images(source, max_side=2000)
+    detector_specs = [("SIFT", cv2.NORM_L2)]
+    if hasattr(cv2, "AKAZE_create"):
+        detector_specs.append(("AKAZE", cv2.NORM_HAMMING))
+    best = None
+    siblings = sibling_boxes or []
+    for detector_name, norm in detector_specs:
+        if detector_name == "SIFT":
+            if not hasattr(cv2, "SIFT_create"):
+                continue
+            detector = cv2.SIFT_create(nfeatures=10000, contrastThreshold=0.001)
+        else:
+            detector = cv2.AKAZE_create(threshold=0.0005)
+        source_key = ("source", id(source), detector_name)
+        cached_source = feature_cache.get(source_key) if feature_cache is not None else None
+        if cached_source is None:
+            kp_source, des_source = detector.detectAndCompute(source_small, None)
+            if feature_cache is not None:
+                feature_cache[source_key] = (kp_source, des_source)
+        else:
+            kp_source, des_source = cached_source
+        if des_source is None or len(kp_source) < 8:
+            continue
+        detector_best = None
+        for rotation in rotations:
+            rotated = rotate_image(target, rotation)
+            target_small, target_factor = _feature_images(rotated, max_side=2000)
+            target_key = ("target", id(target), rotation, detector_name)
+            cached_target = feature_cache.get(target_key) if feature_cache is not None else None
+            if cached_target is None:
+                kp_target, des_target = detector.detectAndCompute(target_small, None)
+                if feature_cache is not None:
+                    feature_cache[target_key] = (kp_target, des_target)
+            else:
+                kp_target, des_target = cached_target
+            if des_target is None or len(kp_target) < 8:
+                continue
+            pairs = cv2.BFMatcher(norm).knnMatch(des_target, des_source, k=2)
+            good = [pair[0] for pair in pairs if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance]
+            if len(good) < 8:
+                continue
+            if match_only:
+                candidate = {"matches": len(good), "rotation": rotation, "feature_detector": detector_name,
+                             "ncc_score": -1.0, "ncc_warped": -1.0, "inliers": 0, "needs_review": True}
+                if detector_best is None or candidate["matches"] > detector_best["matches"]:
+                    detector_best = candidate
+                continue
+            src_small = np.float32([kp_target[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+            dst_small = np.float32([kp_source[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+            matrix, inlier_mask = cv2.estimateAffinePartial2D(
+                src_small, dst_small, method=cv2.RANSAC, ransacReprojThreshold=2.0,
+                maxIters=5000, confidence=0.995, refineIters=10)
+            if matrix is None or inlier_mask is None:
+                continue
+            full_matrix = _full_resolution_matrix(matrix, source_factor, target_factor)
+            src = src_small * target_factor
+            dst = dst_small * source_factor
+            projected = cv2.transform(src, full_matrix)
+            mask = inlier_mask.ravel().astype(bool)
+            errors = np.linalg.norm(projected - dst, axis=2).ravel()[mask]
+            inliers = int(mask.sum())
+            rms = float(np.sqrt(np.mean(errors ** 2))) if errors.size else None
+            sanity = geometry_sanity(full_matrix, rotated.shape, source.shape)
+            collision_clear = sanity["valid"] and sibling_boxes_clear(sanity["box"], siblings)
+            sh, sw = source.shape
+            warped = cv2.warpAffine(rotated, full_matrix, (sw, sh), flags=cv2.INTER_LINEAR,
+                                    borderMode=cv2.BORDER_CONSTANT, borderValue=255)
+            ones = np.full(rotated.shape, 255, dtype=np.uint8)
+            valid = cv2.warpAffine(ones, full_matrix, (sw, sh), flags=cv2.INTER_NEAREST,
+                                   borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            valid = cv2.erode(valid, np.ones((3, 3), dtype=np.uint8))
+            x0 = max(0, int(math.floor(sanity["box"][0] * sw)))
+            y0 = max(0, int(math.floor(sanity["box"][1] * sh)))
+            x1 = min(sw, int(math.ceil(sanity["box"][2] * sw)))
+            y1 = min(sh, int(math.ceil(sanity["box"][3] * sh)))
+            ncc = normalized_ncc(source[y0:y1, x0:x1], warped[y0:y1, x0:x1],
+                                 valid[y0:y1, x0:x1]) if sanity["valid"] else -1.0
+            candidate = {"ncc_score": ncc, "ncc_warped": ncc, "rotation": rotation,
+                         "cut_rotation": (-rotation) % 360, "inliers": inliers,
+                         "matches": len(good), "inlier_ratio": inliers / len(good), "rms_px": rms,
+                         "feature_detector": detector_name, "affine_target_to_source": full_matrix.tolist(),
+                         **sanity}
+            candidate["needs_review"] = not collision_clear
+            if not collision_clear:
+                candidate["reasons"] = candidate["reasons"] + ["sibling_collision"]
+            method = sift_acceptance_method(candidate) if collision_clear else None
+            candidate["match_method"] = method or "sift_ransac_full_sheet"
+            candidate["needs_review"] = method is None
+            if detector_best is None or (not candidate["needs_review"], ncc, inliers) > (
+                    not detector_best["needs_review"], detector_best["ncc_warped"], detector_best["inliers"]):
+                detector_best = candidate
+            if method:
+                return candidate
+        if best is None or (detector_best is not None and
+                            (not detector_best["needs_review"], detector_best["ncc_warped"], detector_best["inliers"]) >
+                            (not best["needs_review"], best["ncc_warped"], best["inliers"])):
+            best = detector_best
+    return best
+
+
+def _offset_for_box(label: str, box: list[float], source: np.ndarray, rotated: np.ndarray) -> int:
+    cols, rows = layout_for(source, rotated, label)
+    center = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2]
+    return min(range(cols * rows), key=lambda offset: (
+        (normalized_grid_box(label, offset, source, rotated)[0] +
+         normalized_grid_box(label, offset, source, rotated)[2]) / 2 - center[0]) ** 2 +
+        ((normalized_grid_box(label, offset, source, rotated)[1] +
+          normalized_grid_box(label, offset, source, rotated)[3]) / 2 - center[1]) ** 2)
+
+
 def match_multiscale(source: np.ndarray, target: np.ndarray, label: str, refine: bool = True,
                      prior: dict | None = None, offset: int | None = None) -> dict:
     """Coarse geometry/rotation search followed by feature and fine-scale NCC.
@@ -417,6 +624,9 @@ def evaluate_target_slot(source_page: pymupdf.Page, source_gray: np.ndarray,
     if best is None:
         best = match_multiscale(source_gray, target_gray, label, refine=refine, prior=prior,
                                 offset=offset)
+        if best["ncc_score"] >= NCC_MIN:
+            best["multiscale_detail"] = best["match_method"]
+            best["match_method"] = "multiscale_ncc"
     best.update({"target_file": target_path.name,
                  "needs_review": best["ncc_score"] is not None and best["ncc_score"] < NCC_MIN, **facts})
     if hint.get("derivable"):
@@ -447,6 +657,16 @@ def update_prior(prior: dict | None, result: dict) -> dict | None:
     return prior
 
 
+def global_fallback_needed(attempts: list[tuple[int, int, dict]], slot: int, target_number: int) -> bool:
+    """Global search is needed at work start or when the best coarse hit is ahead."""
+    if target_number == 0:
+        return True
+    if not attempts:
+        return False
+    best = max(attempts, key=lambda item: item[2]["ncc_score"] if item[2]["ncc_score"] is not None else -1.0)
+    return best[0] > slot and (best[2]["ncc_score"] or -1.0) >= 0.10
+
+
 def reconstruct_work(row: dict, source: str, reference: str) -> dict:
     cv2.setNumThreads(1)
     started = time.monotonic()
@@ -459,6 +679,7 @@ def reconstruct_work(row: dict, source: str, reference: str) -> dict:
                     "quell_pdf_sha256": row["quell_pdf_sha256"], "targets": []}
                    for i in range(len(source_doc))]
         gray_cache: dict[int, np.ndarray] = {}
+        feature_cache: dict = {}
         slot = 0
         total_slots = len(source_doc) * per_sheet
         # Global skip budget: only ``total_slots - len(targets)`` source slots may stay
@@ -469,6 +690,7 @@ def reconstruct_work(row: dict, source: str, reference: str) -> dict:
         if budget < 0:
             errors.append(f"Source slots {total_slots} below target pages {len(targets)}")
         prior: dict | None = None
+        last_matched_sheet: int | None = None
         for target_number, target_path in enumerate(targets):
             if slot >= total_slots:
                 errors.append(f"No source slot remains for target {target_number + 1}")
@@ -507,15 +729,82 @@ def reconstruct_work(row: dict, source: str, reference: str) -> dict:
                     result["source_slot_skipped"] = candidate_slot - slot
                     attempts.append((candidate_slot, source_index, result))
                 accepted = next((x for x in attempts if not x[2]["needs_review"]), None)
-            chosen = accepted or max(attempts, key=lambda x: x[2]["ncc_score"])
+            global_needed = global_fallback_needed(attempts, slot, target_number)
+            if accepted is None:
+                # Stage 3: dynamic full-sheet search from the last verified sheet
+                # through +3 sheets. A global fallback is needed only when local
+                # feature geometry cannot corroborate any candidate sheet.
+                start_sheet = last_matched_sheet if last_matched_sheet is not None else slot // per_sheet
+                local_indices = list(range(start_sheet, min(len(source_doc), start_sheet + 4)))
+                sift_results = []
+
+                def run_sift_indices(indices, required_rotation=None):
+                    nonlocal accepted
+                    for source_index in indices:
+                        if source_index * per_sheet > last_slot:
+                            continue
+                        if source_index not in gray_cache:
+                            gray_cache[source_index] = render_gray(source_doc[source_index])
+                        siblings = [t["box"] for t in records[source_index]["targets"] if t.get("box")]
+                        rotations = ((required_rotation,) if required_rotation is not None
+                                     else rotations_for(match_class))
+                        result = sift_ransac_full_sheet(
+                            gray_cache[source_index], target_gray, rotations=rotations,
+                            sibling_boxes=siblings, feature_cache=feature_cache)
+                        if result is None:
+                            continue
+                        rotated = rotate_image(target_gray, result["rotation"])
+                        offset = _offset_for_box(match_class, result["box"], gray_cache[source_index], rotated)
+                        candidate_slot = max(slot, source_index * per_sheet + offset)
+                        if candidate_slot > last_slot:
+                            continue
+                        facts = page_facts(source_doc[source_index], target_page)
+                        result.update({"target_file": target_path.name,
+                                       "source_slot_skipped": candidate_slot - slot, **facts})
+                        attempts.append((candidate_slot, source_index, result))
+                        sift_results.append(result)
+                        if not result["needs_review"]:
+                            accepted = (candidate_slot, source_index, result)
+                            break
+
+                with pymupdf.open(target_path) as target_doc:
+                    target_page = target_doc[0]
+                    target_gray = render_gray(target_page)
+                    run_sift_indices(local_indices)
+                    corroborated = any(r.get("inliers", 0) >= 40 and r.get("valid") for r in sift_results)
+                    if accepted is None and not corroborated and global_needed and np.std(target_gray) >= 1.0:
+                        remaining = [i for i in range(len(source_doc)) if i not in set(local_indices)]
+                        ranked = []
+                        for source_index in remaining:
+                            if source_index * per_sheet > last_slot:
+                                continue
+                            if source_index not in gray_cache:
+                                gray_cache[source_index] = render_gray(source_doc[source_index])
+                            prefilter = sift_ransac_full_sheet(
+                                gray_cache[source_index], target_gray, rotations=rotations_for(match_class),
+                                feature_cache=feature_cache, match_only=True)
+                            if prefilter is not None:
+                                ranked.append((prefilter["matches"], source_index, prefilter["rotation"]))
+                        # Every remaining sheet/orientation participates in Lowe-ratio
+                        # prefiltering; only the twelve strongest global candidates
+                        # need the expensive RANSAC/warp validation.
+                        for _, source_index, rotation in sorted(ranked, reverse=True)[:12]:
+                            run_sift_indices([source_index], required_rotation=rotation)
+                            if accepted is not None:
+                                break
+            chosen = accepted or max(attempts, key=lambda x: x[2]["ncc_score"] if x[2]["ncc_score"] is not None else -1.0)
             candidate_slot, source_index, result = chosen
             result["target_page"] = target_number + 1
             records[source_index]["targets"].append(result)
             prior = update_prior(prior, result)
+            if accepted is not None:
+                last_matched_sheet = source_index
             slot = candidate_slot + 1
     numeric_scores = [t["ncc_score"] for r in records for t in r["targets"] if t["ncc_score"] is not None]
     review = [{"source_page": r["source_page"], "target_page": t["target_page"], "ncc_score": t["ncc_score"],
-               "match_method": t["match_method"]} for r in records for t in r["targets"] if t.get("needs_review")]
+               "match_method": t["match_method"], "reasons": t.get("reasons", []),
+               "inliers": t.get("inliers"), "rms_px": t.get("rms_px")}
+              for r in records for t in r["targets"] if t.get("needs_review")]
     assigned = sum(len(r["targets"]) for r in records)
     if assigned != len(targets):
         errors.append(f"Assigned {assigned}/{len(targets)} target pages")
@@ -536,6 +825,17 @@ def split_works(complete: list[dict]) -> tuple[set[str], set[str], dict]:
         detail[label] = {"total": len(ids), "dev": n_dev, "holdout": len(ids) - n_dev,
                          "dev_ids": ids[:n_dev], "holdout_ids": ids[n_dev:]}
     return dev, holdout, detail
+
+
+def split_gate(split: dict) -> tuple[bool, list[str]]:
+    """Require complete-work coverage in both splits for every class."""
+    failures = []
+    for label in CLASSES:
+        row = split[label]
+        minimum_holdout = 1 if label == "2->1 (90°)" and row["total"] == 3 else 2
+        if row["dev"] < 2 or row["holdout"] < minimum_holdout:
+            failures.append(f"{label}: dev {row['dev']}/2, holdout {row['holdout']}/{minimum_holdout}")
+    return not failures, failures
 
 
 def write_jsonl(path: Path, results: list[dict], ids: set[str]) -> int:
@@ -565,33 +865,60 @@ def v1_class_stats(inventory: dict) -> dict:
     return result
 
 
+def v2_complete_stats() -> dict:
+    """Read the immutable historical report rather than duplicating its counts."""
+    report = Path(__file__).parents[1] / "reports" / "2026-12-18_ground_truth_report_v2.md"
+    result = {}
+    for line in report.read_text(encoding="utf-8").splitlines():
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) == 7 and cells[0] in CLASSES:
+            result[cells[0]] = cells[2]
+    return result
+
+
 def write_report(path: Path, results: list[dict], split: dict, counts: dict,
-                 inventory: dict, wall_seconds: float) -> None:
+                 inventory: dict, wall_seconds: float, jobs: int) -> None:
     v1 = v1_class_stats(inventory)
+    v2 = v2_complete_stats()
     comparison = []
     for label in CLASSES:
         rows = [r for r in results if r["class"] == label]
-        pages = sum(r["N"] for r in rows)
-        accepted = sum(s >= NCC_MIN for r in rows for s in r["scores"])
-        blanks = sum(r["blank_pages"] for r in rows)
-        comparison.append([label, f"{v1[label]['complete']}/{v1[label]['works']}",
-                           f"{sum(r['complete'] for r in rows)}/{len(rows)}",
-                           v1[label]["accepted"], accepted, blanks, sum(len(r["needs_review"]) for r in rows)])
+        accepted = sum(not t.get("needs_review") and t.get("ncc_score") is not None
+                       for r in rows for record in r["records"] for t in record["targets"])
+        sparse = sum(t.get("match_method") == "sift_ransac_sparse_page"
+                     for r in rows for record in r["records"] for t in record["targets"])
+        comparison.append([label, f"{v1[label]['complete']}/{v1[label]['works']}", v2.get(label, "missing"),
+                           f"{sum(r['complete'] for r in rows)}/{len(rows)}", accepted, sparse,
+                           sum(r["blank_pages"] for r in rows), sum(len(r["needs_review"]) for r in rows)])
     all_scores = [s for r in results for s in r["scores"]]
-    review_rows = [[r["id"], x["source_page"], x["target_page"], x["match_method"], x["ncc_score"]]
-                   for r in results for x in r["needs_review"]]
     complete = [r for r in results if r["complete"]]
-    status = "fertig" if len(results) == 80 and all(split[c]["total"] for c in CLASSES) else "fehler"
-    lines = [f"STATUS: {status}", "", "# Ground truth v2 — multi-scale, features and blank pages", "",
+    gate_ok, gate_failures = split_gate(split)
+    status = "fertig" if len(results) == 80 and gate_ok and not any(r["errors"] for r in results) else "fehler"
+    causes = []
+    for result in sorted(results, key=lambda x: x["id"]):
+        if not result["needs_review"] and not result["errors"]:
+            continue
+        methods = {}
+        for item in result["needs_review"]:
+            methods[item["match_method"]] = methods.get(item["match_method"], 0) + 1
+        top = sorted(methods.items(), key=lambda item: (-item[1], item[0]))[:3]
+        causes.append([result["id"], len(result["needs_review"]),
+                       ", ".join(f"{name} ({count})" for name, count in top) or "—",
+                       "; ".join(result["errors"]) or "—"])
+    script_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    lines = [f"STATUS: {status}", "", "# Ground truth v2.1 — SIFT/RANSAC and subpixel warp", "",
              f"Generated: {dt.datetime.now().astimezone().isoformat(timespec='seconds')}", "",
-             f"Seed `{SEED}`; fixed numeric gate `TM_CCOEFF_NORMED >= {NCC_MIN}`; base rendering {DPI} DPI; "
-             "direct PDF BBox validation at 75/100/150/300 DPI; "
-             f"four worker processes; wall time {wall_seconds:.2f} s.", "",
-             "Blank pages are accepted only when both the target and its class/position-specific source region "
-             "meet fixed variance/std and edge-fraction limits. They have `ncc_score: null`, not a fabricated score.", "",
-             "## v1 / v2 comparison", "",
-             markdown_table(["Class", "v1 complete works", "v2 complete works", "v1 NCC accepted",
-                             "v2 NCC accepted", "v2 verified blanks", "v2 needs_review"], comparison), "",
+             f"Seed `{SEED}`; base rendering {DPI} DPI; {jobs} worker processes; wall time {wall_seconds:.2f} s.", "",
+             f"Executed `scripts/build_ground_truth.py` SHA256: `{script_sha256}`.", "",
+             "Stage 1 verifies blank pairs; stage 2 accepts multiscale NCC >= 0.92. Stage 3 uses Lowe ratio "
+             "0.75, RANSAC reprojection threshold 2.0 px, geometry/sibling checks and subpixel affine warping. "
+             "The sparse-page path additionally requires NCC >= 0.85, 80 inliers, ratio >= 0.50 and RMS < 0.80 px.", "",
+             "## Four-class acceptance gate", "",
+             ("PASS: every class meets the complete-work dev/holdout minimum." if gate_ok else
+              "FAIL: " + "; ".join(gate_failures)), "",
+             "## v1 / v2 / v2.1 evolution", "",
+             markdown_table(["Class", "v1 complete", "v2 complete", "v2.1 complete", "v2.1 numeric accepted",
+                             "v2.1 sparse", "v2.1 blanks", "v2.1 needs_review"], comparison), "",
              f"Total: {len(results)} works, {sum(r['N'] for r in results)} target pages, {len(complete)} complete works, "
              f"{sum(len(r['needs_review']) for r in results)} needs_review, {sum(r['blank_pages'] for r in results)} verified blanks.", "",
              (f"Numeric NCC min/median/max: {min(all_scores):.6f} / {statistics.median(all_scores):.6f} / "
@@ -608,9 +935,9 @@ def write_report(path: Path, results: list[dict], split: dict, counts: dict,
                               f"{statistics.median(r['scores']):.5f}" if r["scores"] else None,
                               r["blank_pages"], len(r["needs_review"]), r["complete"], r["seconds"]]
                              for r in sorted(results, key=lambda x: x["id"])]), "",
-             "## needs_review", "",
-             markdown_table(["Work ID", "Source sheet", "Target page", "Method", "NCC"], review_rows)
-             if review_rows else "None.", "",
+             "## Top causes for incomplete works", "",
+             markdown_table(["Work ID", "Review pages", "Top methods", "Errors"], causes)
+             if causes else "None.", "",
              "All input PDFs remained read-only. Output records contain no machine-specific paths."]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -627,20 +954,24 @@ def verify_outputs(dev_path: Path, holdout_path: Path) -> None:
             assert "/home/" not in line
             for target in row["targets"]:
                 assert not target["needs_review"]
-                assert target["match_method"] == "blank_page_verified" or target["ncc_score"] >= NCC_MIN
+                method = target["match_method"]
+                assert (method == "blank_page_verified" or target["ncc_score"] >= NCC_MIN or
+                        (method == "sift_ransac_sparse_page" and target["ncc_score"] >= 0.85 and
+                         target.get("inliers", 0) >= 80 and target.get("inlier_ratio", 0) >= 0.50 and
+                         target.get("rms_px") is not None and target["rms_px"] < 0.80))
                 assert target["rotation"] in (0, 90, 180, 270)
                 box = target["box"]
                 assert len(box) == 4 and 0 <= box[0] < box[2] <= 1.000001 and 0 <= box[1] < box[3] <= 1.000001
-    print("V2_VERIFY_OK " + json.dumps({p.name: len(p.read_text().splitlines()) for p in (dev_path, holdout_path)}))
+    print("V21_VERIFY_OK " + json.dumps({p.name: len(p.read_text().splitlines()) for p in (dev_path, holdout_path)}))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--works", nargs="*", help="Smoke-test selected eligible work IDs")
-    parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
+    parser.add_argument("--jobs", type=int, default=min(12, os.cpu_count() or 1))
     args = parser.parse_args()
-    if not 1 <= args.jobs <= 4:
-        raise ValueError("Use 1..4 worker processes")
+    if not 1 <= args.jobs <= 12:
+        raise ValueError("Use 1..12 worker processes")
     wall_started = time.monotonic()
     corpus = Path(os.environ["BENCHMARK_CORPUS_DIR"])
     cache = Path(os.environ["BENCHMARK_REF_DIR"])
@@ -690,17 +1021,22 @@ def main() -> None:
     n_dev = write_jsonl(dev_path, results, dev)
     n_holdout = write_jsonl(holdout_path, results, holdout)
     wall_seconds = time.monotonic() - wall_started
-    report_path = report_dir / ("ground_truth_report_v2_smoke.md" if smoke else "2026-12-18_ground_truth_report_v2.md")
-    write_report(report_path, results, split, counts, inventory, wall_seconds)
+    report_path = report_dir / ("ground_truth_report_v2_1_smoke.md" if smoke else "2026-12-19_ground_truth_report_v2_1.md")
+    write_report(report_path, results, split, counts, inventory, wall_seconds, args.jobs)
     verify_outputs(dev_path, holdout_path)
+    gate_ok, gate_failures = split_gate(split)
     summary = {"seed": SEED, "ncc_min": NCC_MIN, "jobs": args.jobs, "wall_seconds": round(wall_seconds, 2),
+               "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+               "four_class_gate": gate_ok, "four_class_gate_failures": gate_failures,
                "works": len(results), "complete_works": len(complete), "target_pages": sum(r["N"] for r in results),
-               "numeric_accepted": sum(s >= NCC_MIN for r in results for s in r["scores"]),
+               "numeric_accepted": sum(not t.get("needs_review") and t.get("ncc_score") is not None
+                                       for r in results for record in r["records"] for t in record["targets"]),
                "blank_pages": sum(r["blank_pages"] for r in results),
                "needs_review": sum(len(r["needs_review"]) for r in results),
                "dev_rows": n_dev, "holdout_rows": n_holdout, "split": split}
     (out / f"run_summary{suffix}.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
-    print("V2_SUMMARY " + json.dumps({k: v for k, v in summary.items() if k != "split"}, ensure_ascii=False), flush=True)
+    (out / f"all_results{suffix}.json").write_text(json.dumps(results, ensure_ascii=False) + "\n")
+    print("V21_SUMMARY " + json.dumps({k: v for k, v in summary.items() if k != "split"}, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

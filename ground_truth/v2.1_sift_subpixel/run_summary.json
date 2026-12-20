@@ -1,0 +1,87 @@
+{
+  "seed": 20261218,
+  "ncc_min": 0.92,
+  "jobs": 12,
+  "wall_seconds": 6734.61,
+  "script_sha256": "e2e55762ecd80c981697678110ee8f79f1ed9063b2e62fee57f100dc818ff2c4",
+  "four_class_gate": false,
+  "four_class_gate_failures": [
+    "2->1 (90°): dev 0/2, holdout 0/2"
+  ],
+  "works": 80,
+  "complete_works": 32,
+  "target_pages": 5854,
+  "numeric_accepted": 2744,
+  "blank_pages": 25,
+  "needs_review": 3085,
+  "dev_rows": 366,
+  "holdout_rows": 540,
+  "split": {
+    "1->1": {
+      "total": 21,
+      "dev": 13,
+      "holdout": 8,
+      "dev_ids": [
+        "Meder_2001_Computerspiele_Vorwort",
+        "Meder_2014_DasMediumalsFaktizitätderWechselwirkungvonIchundWelt",
+        "Meder_1993_InformationTechnologyinEducationinGermanyasaWhole",
+        "Meder_2015_Technologien",
+        "Meder_2013_Habitus",
+        "Meder_2009_Assurance",
+        "Meder_1984_WittgensteinoderdiePoetikderPostmodernen",
+        "Meder_1995_Multimedia_eineHerausforderungfürdieBildungoderLesenundSchreibeninderInformationsgesellschaft",
+        "Meder_2009_Qualitätssicherung",
+        "Meder_1982_Operationsanalyse",
+        "Meder_2009_RQCC",
+        "Meder_2007_Kontingenz",
+        "Meder_1998_Wissensorganisation_StudienbriefzumwissenschaftlichenStudiengangCongress_undTagungsmanagement"
+      ],
+      "holdout_ids": [
+        "Meder_1989_EinKolloquium",
+        "Meder_2020_Chapter_BildungUndDaten-Kapitalismus",
+        "Meder_1982_Interaktionsanalyse",
+        "Meder_2014_EinleitungPerspektivenderMedienbildung",
+        "Meder_2001_Computerspiele_Theorie",
+        "Meder_2015_ComputerspieleinderKinderkultur",
+        "Meder_1982_DieResultatederUntersuchung",
+        "Meder_2009_Prüfungsverfahren"
+      ]
+    },
+    "2->1": {
+      "total": 6,
+      "dev": 4,
+      "holdout": 2,
+      "dev_ids": [
+        "Meder_1982_Familyresemblanceandempiricalclassification",
+        "Meder_1975_Prinzip_OCR",
+        "Meder_1998_NeueTechnologienundErziehung_Bildung",
+        "Meder_2014_EmpirievonProzessen"
+      ],
+      "holdout_ids": [
+        "Meder_1986_TypologischeKlassifikation",
+        "Meder_2009_KlassifikationderMedien"
+      ]
+    },
+    "2->1 (90°)": {
+      "total": 0,
+      "dev": 0,
+      "holdout": 0,
+      "dev_ids": [],
+      "holdout_ids": []
+    },
+    "4->1": {
+      "total": 5,
+      "dev": 3,
+      "holdout": 2,
+      "dev_ids": [
+        "Meder_1978_Metrisierung",
+        "Meder_1978_Gesetz",
+        "Meder_1978_Lernen"
+      ],
+      "holdout_ids": [
+        "Meder_1978_Parameter",
+        "Meder_1978_Gegenstandsbereich"
+      ]
+    }
+  }
+}
