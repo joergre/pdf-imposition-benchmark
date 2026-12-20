@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 
 import run_f4_vlm  # noqa: E402
+import pod_adapter  # noqa: E402
 import run_f5_agentic  # noqa: E402
 from benchmark_common import (SEED, append_jsonl, box_iou, inclusion_recall,  # noqa: E402
                               load_resume_keys, normalized_box, percentile,
@@ -23,7 +25,9 @@ from run_f4_vlm import (DEFAULT_MODELS, ModelRequest, extract_json_object,  # no
 from run_f5_agentic import AgentState, apply_agent_action  # noqa: E402
 from evaluate_part2 import (exact_mcnemar, evaluate_rows, kendall_tau,  # noqa: E402
                             pareto_front, work_bootstrap)
-from run_f2_f3_pod import CANDIDATES, normalize_prediction_document, pod_plan  # noqa: E402
+from run_f2_f3_pod import (CANDIDATES, execute_adapter, normalize_prediction_document,  # noqa: E402
+                           pod_plan)
+import run_f2_f3_pod  # noqa: E402
 
 
 def test_commit_hash_can_be_injected_on_exported_worker(monkeypatch):
@@ -185,6 +189,165 @@ def test_pod_pins_normalization_and_plan():
     docling = pod_plan(["docling"], package_versions={"docling": "test-pin"})
     assert docling["candidates"][0]["version"] == "test-pin"
     assert docling["candidates"][0]["immutable_version_supplied"] is True
+
+
+def test_pod_adapter_expands_source_page(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return SimpleNamespace(returncode=0, stdout='{"width": 1, "height": 1}', stderr="")
+
+    monkeypatch.setattr(run_f2_f3_pod.subprocess, "run", fake_run)
+    execute_adapter("adapter --pdf {pdf} --page {page} --output {output}",
+                    tmp_path / "source.pdf", tmp_path / "prediction.json", 5, source_page=7)
+    assert captured["command"] == [
+        "adapter", "--pdf", str(tmp_path / "source.pdf"), "--page", "7",
+        "--output", str(tmp_path / "prediction.json"),
+    ]
+
+
+def test_pod_resume_skips_existing_work_page_model(monkeypatch, tmp_path, capsys):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    pdf = corpus / "work.pdf"
+    pdf.write_bytes(b"test-pdf")
+    row = {"class": "2->1", "work_id": "work", "source_page": 3,
+           "quell_pdf_sha256": hashlib.sha256(pdf.read_bytes()).hexdigest()}
+    ground_truth = tmp_path / "ground_truth.jsonl"
+    ground_truth.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    output = output_dir / "doclayout-yolo.jsonl"
+    existing = {"work_id": "work", "source_page": 3,
+                "model": CANDIDATES["doclayout-yolo"]["model"]}
+    output.write_text(json.dumps(existing) + "\n", encoding="utf-8")
+
+    def unexpected_adapter_call(*args, **kwargs):
+        raise AssertionError("resume must not invoke the adapter")
+
+    monkeypatch.setattr(run_f2_f3_pod, "execute_adapter", unexpected_adapter_call)
+    result = run_f2_f3_pod.main([
+        "--ground-truth", str(ground_truth), "--corpus-dir", str(corpus),
+        "--output-dir", str(output_dir), "--candidate", "doclayout-yolo",
+        "--command", "doclayout-yolo=adapter {pdf} {page} {output}",
+        "--execute", "--resume",
+    ])
+    assert result == 0
+    assert len(output.read_text(encoding="utf-8").splitlines()) == 1
+    assert '"status": "resumed"' in capsys.readouterr().out
+
+
+def test_normalize_prediction_document_accepts_normalized_targets():
+    document = {"width": 200, "height": 100, "coordinate_system": "normalized",
+                "targets": [{"bbox": [-0.1, 0.25, 0.5, 1.1],
+                             "cut_rotation": 450, "rotation": -90}]}
+    assert normalize_prediction_document(document) == [{
+        "target_page": 1, "box": [0.0, 0.25, 0.5, 1.0],
+        "cut_rotation": 90, "rotation": 270, "abstain": False,
+    }]
+
+
+def test_pod_adapter_orders_full_width_header_then_columns():
+    boxes = [[550, 150, 950, 750], [50, 450, 450, 750],
+             [0, 0, 1000, 100], [50, 150, 450, 400]]
+    assert pod_adapter.prediction_document((1000, 800), boxes) == {
+        "width": 1000, "height": 800,
+        "pages": [{"target_page": 1, "box": [0.0, 0.0, 1000.0, 100.0]},
+                  {"target_page": 2, "box": [50.0, 150.0, 450.0, 400.0]},
+                  {"target_page": 3, "box": [50.0, 450.0, 450.0, 750.0]},
+                  {"target_page": 4, "box": [550.0, 150.0, 950.0, 750.0]}],
+    }
+
+
+def test_doclayout_yolo_uses_pinned_checkpoint(monkeypatch):
+    calls = {}
+
+    class FakeYOLO:
+        def __init__(self, checkpoint):
+            calls["checkpoint"] = checkpoint
+
+        def predict(self, image, **kwargs):
+            calls["predict"] = (image, kwargs)
+            return [SimpleNamespace(boxes=SimpleNamespace(
+                xyxy=SimpleNamespace(tolist=lambda: [[1, 2, 30, 40]])))]
+
+    def fake_download(**kwargs):
+        calls["download"] = kwargs
+        return "/tmp/model.pt"
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(hf_hub_download=fake_download))
+    monkeypatch.setitem(sys.modules, "doclayout_yolo", SimpleNamespace(YOLOv10=FakeYOLO))
+    image = SimpleNamespace(size=(200, 100))
+    assert pod_adapter.predict_doclayout_yolo(image) == [[1.0, 2.0, 30.0, 40.0]]
+    assert calls["download"] == {
+        "repo_id": "juliozhao/DocLayout-YOLO-DocStructBench",
+        "filename": "doclayout_yolo_docstructbench_imgsz1024.pt",
+        "revision": "8c3299a30b8ff29a1503c4431b035b93220f7b11",
+    }
+    assert calls["checkpoint"] == "/tmp/model.pt"
+    assert calls["predict"][1]["imgsz"] == 1024
+
+
+def test_docling_converts_bottom_left_boxes_to_pixels(monkeypatch):
+    from contextlib import contextmanager
+
+    bbox = SimpleNamespace(l=10, t=90, r=90, b=40, coord_origin="BOTTOMLEFT")
+    item = SimpleNamespace(prov=[SimpleNamespace(page_no=1, bbox=bbox)])
+    document = SimpleNamespace(
+        pages={1: SimpleNamespace(size=SimpleNamespace(width=100, height=100))},
+        iterate_items=lambda: [(item, 0)],
+    )
+    converter = SimpleNamespace(convert=lambda path: SimpleNamespace(document=document))
+
+    @contextmanager
+    def fake_single_page_pdf(pdf, page):
+        assert (pdf, page) == (Path("source.pdf"), 2)
+        yield Path("single.pdf")
+
+    monkeypatch.setitem(sys.modules, "docling.document_converter",
+                        SimpleNamespace(DocumentConverter=lambda: converter))
+    monkeypatch.setattr(pod_adapter, "single_page_pdf", fake_single_page_pdf)
+    image = SimpleNamespace(size=(200, 200))
+    assert pod_adapter.predict_docling(Path("source.pdf"), 2, image) == [[20.0, 20.0, 180.0, 120.0]]
+
+
+def test_marker_surya_and_paddleocr_return_layout_boxes(monkeypatch):
+    class FakeLayoutPredictor:
+        def __call__(self, images):
+            return [SimpleNamespace(bboxes=[SimpleNamespace(bbox=[5, 6, 70, 80])])]
+
+    monkeypatch.setitem(sys.modules, "surya.layout", SimpleNamespace(LayoutPredictor=FakeLayoutPredictor))
+    image = SimpleNamespace(size=(200, 100))
+    assert pod_adapter.predict_marker_surya(image) == [[5.0, 6.0, 70.0, 80.0]]
+
+    result = SimpleNamespace(json={"res": {"parsing_res_list": [{"block_bbox": [3, 4, 50, 60]}]}})
+
+    class FakePaddleOCRVL:
+        def predict(self, value):
+            assert value is image
+            return [result]
+
+    monkeypatch.setitem(sys.modules, "paddleocr", SimpleNamespace(PaddleOCRVL=FakePaddleOCRVL))
+    assert pod_adapter.predict_paddleocr_vl(image) == [[3.0, 4.0, 50.0, 60.0]]
+
+
+def test_pod_adapter_cli_writes_expected_json_without_gpu_imports(monkeypatch, tmp_path):
+    import ast
+
+    tree = ast.parse(Path(pod_adapter.__file__).read_text(encoding="utf-8"))
+    top_level_imports = {alias.name.split(".")[0] for node in tree.body
+                         if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
+    assert not top_level_imports & {"doclayout_yolo", "docling", "surya", "paddleocr", "torch"}
+
+    monkeypatch.setattr(pod_adapter, "render_page", lambda pdf, page: SimpleNamespace(size=(200, 100)))
+    monkeypatch.setattr(pod_adapter, "predict_marker_surya", lambda image: [[0, 0, 100, 100]])
+    output = tmp_path / "nested" / "prediction.json"
+    assert pod_adapter.main(["--candidate", "marker-surya", "--pdf", "source.pdf",
+                             "--page", "1", "--output", str(output)]) == 0
+    assert json.loads(output.read_text(encoding="utf-8")) == {
+        "width": 200, "height": 100, "pages": [{"target_page": 1, "box": [0.0, 0.0, 100.0, 100.0]}],
+    }
 
 
 def test_local_request_shape_and_token_cost():

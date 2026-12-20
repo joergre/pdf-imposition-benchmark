@@ -99,9 +99,10 @@ def pod_plan(names: Sequence[str], output_mode: str = "jsonl-output",
 
 
 def execute_adapter(command_template: str, source_pdf: Path, output_json: Path,
-                    timeout: float) -> dict[str, Any]:
+                    timeout: float, source_page: int | None = None) -> dict[str, Any]:
     """Run a pinned external adapter with placeholder expansion and no shell."""
-    command = [part.format(pdf=str(source_pdf), output=str(output_json)) for part in shlex.split(command_template)]
+    command = [part.format(pdf=str(source_pdf), output=str(output_json), page=source_page)
+               for part in shlex.split(command_template)]
     if not command:
         raise ValueError("Empty adapter command")
     proc = subprocess.run(command, check=False, timeout=timeout, capture_output=True, text=True)
@@ -118,10 +119,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--corpus-dir", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--candidate", action="append", choices=sorted(CANDIDATES), required=True)
-    parser.add_argument("--command", action="append", help="candidate=adapter {pdf} {output}; required with --execute")
+    parser.add_argument("--command", action="append",
+                        help="candidate=adapter {pdf} {page} {output}; required with --execute")
     parser.add_argument("--revision", action="append", default=[], help="candidate=immutable-revision")
     parser.add_argument("--package-version", action="append", default=[], help="candidate=exact-package-version")
     parser.add_argument("--execute", action="store_true", help="actually invoke adapters; default is plan only")
+    parser.add_argument("--resume", action="store_true",
+                        help="skip output entries already present for (work_id, source_page, model)")
     parser.add_argument("--max-per-work", type=int)
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--pod-cost-per-hour", type=float, default=0.0)
@@ -153,14 +157,23 @@ def main(argv: list[str] | None = None) -> int:
         if candidate not in commands:
             raise ValueError(f"{candidate}: supply --command for the installed pinned adapter")
         output = args.output_dir / f"{candidate}.jsonl"
+        done = ({(row.get("work_id"), int(row["source_page"]), row.get("model"))
+                 for row in read_jsonl(output) if row.get("source_page") is not None}
+                if args.resume else set())
         documents = {}
         for row in rows:
+            key = (row["work_id"], int(row["source_page"]), pin["model"])
+            if key in done:
+                print("POD_SKIPPED " + json.dumps({"candidate": candidate, "work_id": row["work_id"],
+                      "source_page": row["source_page"], "status": "resumed"}), flush=True)
+                continue
             started = time.perf_counter()
             try:
                 pdf = find_source_pdf(args.corpus_dir, row["work_id"], row["quell_pdf_sha256"])
                 adapter_output = args.output_dir / "adapter" / candidate / f"{row['work_id']}_{row['source_page']}.json"
                 adapter_output.parent.mkdir(parents=True, exist_ok=True)
-                document = execute_adapter(commands[candidate], pdf, adapter_output, args.timeout)
+                document = execute_adapter(commands[candidate], pdf, adapter_output, args.timeout,
+                                           source_page=int(row["source_page"]))
                 predictions = normalize_prediction_document(document)
                 elapsed = time.perf_counter() - started
                 record = base_record(row, pin["family"], candidate, elapsed, pin["model"])
@@ -169,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
                                "checkpoint": pin["checkpoint"], "cost_usd": elapsed / 3600 * args.pod_cost_per_hour,
                                "pod_cost_per_hour": args.pod_cost_per_hour})
                 append_jsonl(output, record, ("work_id", "source_page", "model"))
+                done.add(key)
                 print("POD " + json.dumps({"candidate": candidate, "work_id": row["work_id"],
                       "source_page": row["source_page"], "latency_seconds": round(elapsed, 6),
                       "targets": len(predictions)}), flush=True)
@@ -177,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
                 record.update({"predictions": [], "candidate": candidate, "error": str(exc)[:700],
                                "abstained": True, "quarantined": True})
                 append_jsonl(output, record, ("work_id", "source_page", "model"))
+                done.add(key)
                 print("POD_ERROR " + json.dumps({"candidate": candidate, "error": str(exc)[:300]}), flush=True)
     return 0
 
