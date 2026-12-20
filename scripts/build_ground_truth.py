@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build v2.1 ground truth from read-only PDF inputs.
+"""Build v2.2 ground truth from read-only PDF inputs.
 
 Required environment variables:
   BENCHMARK_CORPUS_DIR  root containing one directory per work
@@ -10,12 +10,15 @@ Optional: BENCHMARK_REPORT_DIR (defaults to BENCHMARK_OUT_DIR).
 
 The three-stage cascade verifies blank pairs, accepts multiscale NCC >= 0.92,
 then falls back to full-sheet SIFT/AKAZE + RANSAC and subpixel affine warping.
-No input PDF is modified; no local path is emitted into benchmark artifacts.
+For a targeted v2.1 update, stage 4 retries only needs_review pages at 200 DPI
+with identical geometry, sibling-collision and acceptance gates. No input PDF
+is modified; no local path is emitted into benchmark artifacts.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -34,6 +37,7 @@ import pymupdf
 SEED = 20261218
 NCC_MIN = 0.92
 DPI = 100
+FALLBACK_DPI = 200
 CLASSES = ("1->1", "2->1", "2->1 (90°)", "4->1")
 PER_SHEET = {"1->1": 1, "2->1": 2, "2->1 (90°)": 2, "4->1": 4}
 FINE_GRID = (0.96, 0.98, 1.0, 1.02, 1.04)
@@ -50,8 +54,8 @@ def natural(name: str):
     return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", name)]
 
 
-def render_gray(page: pymupdf.Page) -> np.ndarray:
-    pix = page.get_pixmap(dpi=DPI, colorspace=pymupdf.csGRAY, alpha=False)
+def render_gray(page: pymupdf.Page, dpi: int = DPI) -> np.ndarray:
+    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY, alpha=False)
     return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
 
 
@@ -814,6 +818,67 @@ def reconstruct_work(row: dict, source: str, reference: str) -> dict:
             "seconds": round(time.monotonic() - started, 2)}
 
 
+def merge_updated_results(base_results: list[dict], updated_results: list[dict]) -> list[dict]:
+    """Replace only explicitly refreshed works; retain every other v2.1 object verbatim."""
+    updates = {result["id"]: result for result in updated_results}
+    return [updates.get(result["id"], copy.deepcopy(result)) for result in base_results]
+
+
+def retry_needs_review_200dpi(row: dict, previous: dict, source: str, reference: str) -> dict:
+    """Stage 4: retry only v2.1 review pages at 200 DPI with the unchanged SIFT gates.
+
+    Accepted pages and unresolved review records are copied verbatim. No stage 1--3
+    result is recomputed, so the fallback cannot perturb an already accepted page.
+    """
+    cv2.setNumThreads(1)
+    started = time.monotonic()
+    result = copy.deepcopy(previous)
+    records = result["records"]
+    target_paths = {path.name: path for path in Path(reference).glob("seite_*.pdf")}
+    gray_cache: dict[int, np.ndarray] = {}
+    feature_cache: dict = {}
+    with pymupdf.open(source) as source_doc:
+        per_sheet = effective_per_sheet(row["class"], len(source_doc), len(target_paths))
+        match_class = "1->1" if per_sheet == 1 else row["class"]
+        for record in records:
+            source_index = record["source_page"] - 1
+            for target in record["targets"]:
+                if not target.get("needs_review"):
+                    continue
+                if source_index not in gray_cache:
+                    gray_cache[source_index] = render_gray(source_doc[source_index], dpi=FALLBACK_DPI)
+                target_path = target_paths[target["target_file"]]
+                with pymupdf.open(target_path) as target_doc:
+                    target_page = target_doc[0]
+                    target_gray = render_gray(target_page, dpi=FALLBACK_DPI)
+                    siblings = [other["box"] for other in record["targets"]
+                                if other is not target and other.get("box")]
+                    fallback = sift_ransac_full_sheet(
+                        gray_cache[source_index], target_gray, rotations=rotations_for(match_class),
+                        sibling_boxes=siblings, feature_cache=feature_cache)
+                    if fallback is None or fallback["needs_review"]:
+                        continue
+                    facts = page_facts(source_doc[source_index], target_page)
+                original_method = target["match_method"]
+                fallback.update({"target_page": target["target_page"], "target_file": target["target_file"],
+                                 "source_slot_skipped": target.get("source_slot_skipped", 0),
+                                 "fallback_dpi": FALLBACK_DPI, "fallback_stage": 4,
+                                 "fallback_from_method": original_method, **facts})
+                target.clear()
+                target.update(fallback)
+    numeric_scores = [target["ncc_score"] for record in records for target in record["targets"]
+                      if target["ncc_score"] is not None]
+    review = [{"source_page": record["source_page"], "target_page": target["target_page"],
+               "ncc_score": target["ncc_score"], "match_method": target["match_method"],
+               "reasons": target.get("reasons", []), "inliers": target.get("inliers"),
+               "rms_px": target.get("rms_px")}
+              for record in records for target in record["targets"] if target.get("needs_review")]
+    result.update({"scores": numeric_scores, "needs_review": review,
+                   "complete": not review and not result["errors"] and len(records) == row["M"],
+                   "seconds": round(time.monotonic() - started, 2)})
+    return result
+
+
 def split_works(complete: list[dict]) -> tuple[set[str], set[str], dict]:
     dev, holdout, detail = set(), set(), {}
     for class_index, label in enumerate(CLASSES):
@@ -876,10 +941,22 @@ def v2_complete_stats() -> dict:
     return result
 
 
+def v21_complete_stats() -> dict:
+    """Read the immutable v2.1 per-class complete-work counts."""
+    report = Path(__file__).parents[1] / "reports" / "2026-12-19_ground_truth_report_v2_1.md"
+    result = {}
+    for line in report.read_text(encoding="utf-8").splitlines():
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) == 8 and cells[0] in CLASSES:
+            result[cells[0]] = cells[3]
+    return result
+
+
 def write_report(path: Path, results: list[dict], split: dict, counts: dict,
                  inventory: dict, wall_seconds: float, jobs: int) -> None:
     v1 = v1_class_stats(inventory)
     v2 = v2_complete_stats()
+    v21 = v21_complete_stats()
     comparison = []
     for label in CLASSES:
         rows = [r for r in results if r["class"] == label]
@@ -887,9 +964,12 @@ def write_report(path: Path, results: list[dict], split: dict, counts: dict,
                        for r in rows for record in r["records"] for t in record["targets"])
         sparse = sum(t.get("match_method") == "sift_ransac_sparse_page"
                      for r in rows for record in r["records"] for t in record["targets"])
+        fallback = sum(t.get("fallback_dpi") == FALLBACK_DPI and not t.get("needs_review")
+                       for r in rows for record in r["records"] for t in record["targets"])
         comparison.append([label, f"{v1[label]['complete']}/{v1[label]['works']}", v2.get(label, "missing"),
-                           f"{sum(r['complete'] for r in rows)}/{len(rows)}", accepted, sparse,
-                           sum(r["blank_pages"] for r in rows), sum(len(r["needs_review"]) for r in rows)])
+                           v21.get(label, "missing"), f"{sum(r['complete'] for r in rows)}/{len(rows)}",
+                           accepted, sparse, fallback, sum(r["blank_pages"] for r in rows),
+                           sum(len(r["needs_review"]) for r in rows)])
     all_scores = [s for r in results for s in r["scores"]]
     complete = [r for r in results if r["complete"]]
     gate_ok, gate_failures = split_gate(split)
@@ -906,19 +986,21 @@ def write_report(path: Path, results: list[dict], split: dict, counts: dict,
                        ", ".join(f"{name} ({count})" for name, count in top) or "—",
                        "; ".join(result["errors"]) or "—"])
     script_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    lines = [f"STATUS: {status}", "", "# Ground truth v2.1 — SIFT/RANSAC and subpixel warp", "",
+    lines = [f"STATUS: {status}", "", "# Ground truth v2.2 — targeted 200-DPI SIFT fallback", "",
              f"Generated: {dt.datetime.now().astimezone().isoformat(timespec='seconds')}", "",
-             f"Seed `{SEED}`; base rendering {DPI} DPI; {jobs} worker processes; wall time {wall_seconds:.2f} s.", "",
+             f"Seed `{SEED}`; base rendering {DPI} DPI; fallback {FALLBACK_DPI} DPI; {jobs} worker processes; wall time {wall_seconds:.2f} s.", "",
              f"Executed `scripts/build_ground_truth.py` SHA256: `{script_sha256}`.", "",
              "Stage 1 verifies blank pairs; stage 2 accepts multiscale NCC >= 0.92. Stage 3 uses Lowe ratio "
              "0.75, RANSAC reprojection threshold 2.0 px, geometry/sibling checks and subpixel affine warping. "
-             "The sparse-page path additionally requires NCC >= 0.85, 80 inliers, ratio >= 0.50 and RMS < 0.80 px.", "",
+             "The sparse-page path additionally requires NCC >= 0.85, 80 inliers, ratio >= 0.50 and RMS < 0.80 px. "
+             "Stage 4 retries only v2.1 needs_review pages at 200 DPI with identical gates; accepted and other works remain unchanged.", "",
              "## Four-class acceptance gate", "",
              ("PASS: every class meets the complete-work dev/holdout minimum." if gate_ok else
               "FAIL: " + "; ".join(gate_failures)), "",
-             "## v1 / v2 / v2.1 evolution", "",
-             markdown_table(["Class", "v1 complete", "v2 complete", "v2.1 complete", "v2.1 numeric accepted",
-                             "v2.1 sparse", "v2.1 blanks", "v2.1 needs_review"], comparison), "",
+             "## v1 / v2 / v2.1 / v2.2 evolution", "",
+             markdown_table(["Class", "v1 complete", "v2 complete", "v2.1 complete", "v2.2 complete",
+                             "v2.2 numeric accepted", "v2.2 sparse", "v2.2 200-DPI fallback",
+                             "v2.2 blanks", "v2.2 needs_review"], comparison), "",
              f"Total: {len(results)} works, {sum(r['N'] for r in results)} target pages, {len(complete)} complete works, "
              f"{sum(len(r['needs_review']) for r in results)} needs_review, {sum(r['blank_pages'] for r in results)} verified blanks.", "",
              (f"Numeric NCC min/median/max: {min(all_scores):.6f} / {statistics.median(all_scores):.6f} / "
@@ -962,16 +1044,20 @@ def verify_outputs(dev_path: Path, holdout_path: Path) -> None:
                 assert target["rotation"] in (0, 90, 180, 270)
                 box = target["box"]
                 assert len(box) == 4 and 0 <= box[0] < box[2] <= 1.000001 and 0 <= box[1] < box[3] <= 1.000001
-    print("V21_VERIFY_OK " + json.dumps({p.name: len(p.read_text().splitlines()) for p in (dev_path, holdout_path)}))
+    print("V22_VERIFY_OK " + json.dumps({p.name: len(p.read_text().splitlines()) for p in (dev_path, holdout_path)}))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--works", nargs="*", help="Smoke-test selected eligible work IDs")
+    parser.add_argument("--works", nargs="*", help="Smoke-test or refresh selected eligible work IDs")
+    parser.add_argument("--base-results", type=Path,
+                        help="v2.1 all_results.json; with --works, retry only their review pages")
     parser.add_argument("--jobs", type=int, default=min(12, os.cpu_count() or 1))
     args = parser.parse_args()
     if not 1 <= args.jobs <= 12:
         raise ValueError("Use 1..12 worker processes")
+    if args.base_results is not None and not args.works:
+        raise ValueError("--base-results requires an explicit --works list")
     wall_started = time.monotonic()
     corpus = Path(os.environ["BENCHMARK_CORPUS_DIR"])
     cache = Path(os.environ["BENCHMARK_REF_DIR"])
@@ -982,12 +1068,19 @@ def main() -> None:
     hashes = {r["werk_id"]: r["quell_pdf_sha256"] for r in
               map(json.loads, manifest_path.read_text(encoding="utf-8").splitlines())}
     rows = [{**r, "quell_pdf_sha256": hashes[r["id"]]} for r in inventory["eligible"]]
-    smoke = bool(args.works)
-    if smoke:
+    base_results = None
+    base_by_id = {}
+    if args.base_results is not None:
+        base_results = json.loads(args.base_results.read_text(encoding="utf-8"))
+        base_by_id = {result["id"]: result for result in base_results}
+    smoke = bool(args.works) and base_results is None
+    if args.works:
         selected = set(args.works)
         rows = [r for r in rows if r["id"] in selected]
         if {r["id"] for r in rows} != selected:
             raise ValueError("Requested work is not eligible")
+        if base_results is not None and not selected <= set(base_by_id):
+            raise ValueError("Requested work is missing from --base-results")
     out.mkdir(parents=True, exist_ok=True); report_dir.mkdir(parents=True, exist_ok=True)
     results = []
     with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as pool:
@@ -995,7 +1088,12 @@ def main() -> None:
         for row in rows:
             source = choose_source(corpus / row["id"])
             reference = reference_dir(corpus, cache, row["id"], row["N"])
-            futures[pool.submit(reconstruct_work, row, str(source), str(reference))] = row["id"]
+            if base_results is None:
+                future = pool.submit(reconstruct_work, row, str(source), str(reference))
+            else:
+                future = pool.submit(retry_needs_review_200dpi, row, base_by_id[row["id"]],
+                                     str(source), str(reference))
+            futures[future] = row["id"]
         for future in concurrent.futures.as_completed(futures):
             wid = futures[future]
             try:
@@ -1009,6 +1107,8 @@ def main() -> None:
                   "pages": result["N"], "numeric_scores": len(result["scores"]), "blank": result["blank_pages"],
                   "review": len(result["needs_review"]), "errors": result["errors"],
                   "seconds": result["seconds"]}, ensure_ascii=False), flush=True)
+    if base_results is not None:
+        results = merge_updated_results(base_results, results)
     complete = [r for r in results if r["complete"]]
     dev, holdout, split = split_works(complete)
     counts = {c: {"dev": 0, "holdout": 0} for c in CLASSES}
@@ -1021,7 +1121,8 @@ def main() -> None:
     n_dev = write_jsonl(dev_path, results, dev)
     n_holdout = write_jsonl(holdout_path, results, holdout)
     wall_seconds = time.monotonic() - wall_started
-    report_path = report_dir / ("ground_truth_report_v2_1_smoke.md" if smoke else "2026-12-19_ground_truth_report_v2_1.md")
+    report_path = report_dir / ("ground_truth_report_v2_2_smoke.md" if smoke else
+                                "2026-12-20_ground_truth_report_v2_2.md")
     write_report(report_path, results, split, counts, inventory, wall_seconds, args.jobs)
     verify_outputs(dev_path, holdout_path)
     gate_ok, gate_failures = split_gate(split)
@@ -1032,11 +1133,13 @@ def main() -> None:
                "numeric_accepted": sum(not t.get("needs_review") and t.get("ncc_score") is not None
                                        for r in results for record in r["records"] for t in record["targets"]),
                "blank_pages": sum(r["blank_pages"] for r in results),
+               "fallback_pages": sum(t.get("fallback_dpi") == FALLBACK_DPI and not t.get("needs_review")
+                                     for r in results for record in r["records"] for t in record["targets"]),
                "needs_review": sum(len(r["needs_review"]) for r in results),
                "dev_rows": n_dev, "holdout_rows": n_holdout, "split": split}
     (out / f"run_summary{suffix}.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     (out / f"all_results{suffix}.json").write_text(json.dumps(results, ensure_ascii=False) + "\n")
-    print("V21_SUMMARY " + json.dumps({k: v for k, v in summary.items() if k != "split"}, ensure_ascii=False), flush=True)
+    print("V22_SUMMARY " + json.dumps({k: v for k, v in summary.items() if k != "split"}, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":
