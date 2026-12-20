@@ -201,3 +201,115 @@ def test_local_request_shape_and_token_cost():
     assert captured["chat_template_kwargs"] == {"enable_thinking": False}
     cost, usage = usage_cost(response, request)
     assert cost == pytest.approx(0.00014) and usage["total_tokens"] == 120
+
+
+@pytest.mark.parametrize(("provider", "model", "entries", "expected_endpoint", "expected_key"), [
+    ("xai-oauth", "grok-4.7",
+     [{"access_token": "xai-test-token", "base_url": "https://xai.test/v1"}],
+     "https://xai.test/v1", "xai-test-token"),
+    ("minimax-oauth", "MiniMax-M4",
+     [{"access_token": "minimax-test-token", "base_url": "https://minimax.test/anthropic"}],
+     "https://minimax.test/anthropic", "minimax-test-token"),
+    ("nous", "z-ai/glm-5.4",
+     [{"access_token": "unused-oauth-token", "base_url": "https://unused.test/v1"},
+      {"agent_key": "nous-test-key", "inference_base_url": "https://nous.test/v1"}],
+     "https://nous.test/v1", "nous-test-key"),
+    ("google-ai-ultra", "gemini-flash-lite-latest",
+     [{"access_token": "google-test-token"}],
+     "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
+     "google-test-token"),
+])
+def test_oauth_provider_resolution_from_auth(provider, model, entries, expected_endpoint,
+                                             expected_key, monkeypatch):
+    import preflight_capabilities as preflight
+    auth = {"credential_pool": {provider: entries}}
+    monkeypatch.setattr(preflight, "load_hermes", lambda: (auth, {}, {}))
+
+    spec = resolve_provider(provider, model)
+
+    assert spec.provider == provider
+    assert spec.model == model
+    assert spec.endpoint == expected_endpoint
+    assert spec.api_key == expected_key
+
+
+@pytest.mark.parametrize("provider", ["xai-oauth", "minimax-oauth", "nous", "google-ai-ultra"])
+def test_oauth_request_dialect_headers_response_and_cost(provider, monkeypatch):
+    from run_f4_vlm import ModelSpec, request_chat, usage_cost
+    endpoints = {
+        "xai-oauth": "https://xai.test/v1",
+        "minimax-oauth": "https://minimax.test/anthropic",
+        "nous": "https://nous.test/v1",
+        "google-ai-ultra": "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
+    }
+    response_data = {
+        "xai-oauth": {"choices": [{"message": {"content": "xai"}, "finish_reason": "stop"}],
+                      "usage": {"prompt_tokens": 11, "completion_tokens": 3}},
+        "nous": {"choices": [{"message": {"content": "nous"}, "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 11, "completion_tokens": 3}},
+        "minimax-oauth": {"content": [{"type": "text", "text": "mini"}, {"type": "text", "text": "max"}],
+                          "stop_reason": "end_turn", "usage": {"input_tokens": 11, "output_tokens": 3}},
+        "google-ai-ultra": {"steps": [{"type": "model_output", "content": [
+                            {"type": "text", "text": "gemini"}]}],
+                            "usage": {"input_tokens": 11, "output_tokens": 3}},
+    }
+    captured = {}
+
+    class FakeResponse:
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return json.dumps(response_data[provider]).encode("utf-8")
+
+    def fake_urlopen(http_request, timeout):
+        captured["url"] = http_request.full_url
+        captured["headers"] = {key.lower(): value for key, value in http_request.header_items()}
+        captured["payload"] = json.loads(http_request.data.decode("utf-8"))
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr(run_f4_vlm.urllib.request, "urlopen", fake_urlopen)
+    spec = ModelSpec(provider, "test-model", endpoints[provider], "test-token")
+    model_request = ModelRequest(spec, False, timeout=12, max_tokens=99,
+                                 input_cost_per_million=2, output_cost_per_million=4)
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": "inspect"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,VEVTVA=="}},
+    ]}]
+
+    response = request_chat(model_request, messages)
+    payload = captured["payload"]
+    headers = captured["headers"]
+    image = messages[0]["content"][1]["image_url"]["url"]
+    if provider == "minimax-oauth":
+        assert captured["url"] == endpoints[provider] + "/v1/messages"
+        assert payload["messages"][0]["content"][1] == {
+            "type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "VEVTVA=="}}
+        assert headers["x-api-key"] == "test-token"
+        assert headers["anthropic-version"] == "2023-06-01"
+        assert response["content"] == "mini max"
+        assert response["finish_reason"] == "end_turn"
+    elif provider == "google-ai-ultra":
+        assert captured["url"] == endpoints[provider]
+        assert payload["input"][0]["content"][1] == {
+            "type": "image", "mime_type": "image/png", "data": "VEVTVA=="}
+        assert payload["generation_config"] == {"max_output_tokens": 99}
+        assert response["content"] == "gemini"
+    else:
+        assert captured["url"] == endpoints[provider] + "/chat/completions"
+        assert payload["messages"] == messages
+        assert payload["seed"] == SEED
+        assert response["content"] == provider.split("-")[0]
+        if provider == "xai-oauth":
+            assert headers["x-xai-token-auth"] == "xai-grok-cli"
+            assert headers["x-grok-client-mode"] == "headless"
+    assert image.startswith("data:image/png;base64,")
+    assert headers["authorization"] == "Bearer test-token"
+    assert captured["timeout"] == 12
+    cost, usage = usage_cost(response, model_request)
+    assert usage["prompt_tokens"] == 11
+    assert usage["completion_tokens"] == 3
+    assert cost == pytest.approx((11 * 2 + 3 * 4) / 1_000_000)

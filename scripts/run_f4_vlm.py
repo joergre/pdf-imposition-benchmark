@@ -61,25 +61,45 @@ class ModelRequest:
 def _hermes_provider(provider: str, model: str, config_path: Path | None) -> ModelSpec:
     try:
         import preflight_capabilities as preflight
-        if config_path is None:
-            _auth, env, config = preflight.load_hermes()
-        else:
+        auth, env, config = preflight.load_hermes()
+        if config_path is not None:
             import yaml
-            env = dict(os.environ)
-            env.update(preflight.read_env(Path.home() / ".hermes" / ".env"))
-            config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            config = loaded if isinstance(loaded, dict) else {}
     except Exception as exc:
         raise RuntimeError(f"Cannot load Hermes provider {provider!r}: {exc}") from exc
     providers = config.get("providers", {})
-    if provider not in providers:
+    configured = providers.get(provider, {}) if isinstance(providers, dict) else {}
+    if not isinstance(configured, dict):
+        configured = {}
+    auth_providers = auth.get("providers", {})
+    auth_configured = auth_providers.get(provider, {}) if isinstance(auth_providers, dict) else {}
+    if not isinstance(auth_configured, dict):
+        auth_configured = {}
+    entries = auth.get("credential_pool", {}).get(provider, [])
+    entry = entries[0] if entries else {}
+    if provider == "nous":
+        entry = next((item for item in entries if item.get("agent_key")), auth_configured or entry)
+    endpoint = ""
+    api_key = ""
+    if provider in {"xai-oauth", "minimax-oauth", "nous", "google-ai-ultra"}:
+        api_key = str(entry.get("access_token") or entry.get("agent_key") or
+                      auth_configured.get("access_token") or auth_configured.get("agent_key") or "")
+        if provider == "nous":
+            api_key = str(entry.get("agent_key") or api_key)
+        endpoint = str(entry.get("base_url") or entry.get("inference_base_url") or
+                       auth_configured.get("inference_base_url") or auth_configured.get("base_url") or "")
+        if provider == "google-ai-ultra":
+            endpoint = "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota"
+    endpoint = endpoint or str(configured.get("api", ""))
+    api_key = api_key or preflight.resolve_secret(str(configured.get("api_key", "")), env)
+    selected_model = model or str(configured.get("default_model") or
+                                  auth_configured.get("default_model") or "")
+    if not endpoint and not api_key and not configured and not entry and not auth_configured:
         raise RuntimeError(f"Hermes provider {provider!r} is not configured")
-    configured = providers[provider]
-    endpoint = str(configured.get("api", "")).rstrip("/")
-    api_key = preflight.resolve_secret(str(configured.get("api_key", "")), env)
-    selected_model = model or str(configured.get("default_model", ""))
     if not endpoint or not api_key or not selected_model:
         raise RuntimeError(f"Incomplete Hermes provider configuration for {provider!r}")
-    return ModelSpec(provider, selected_model, endpoint, api_key)
+    return ModelSpec(provider, selected_model, endpoint.rstrip("/"), api_key)
 
 
 def resolve_provider(provider: str, model: str = "", endpoint: str | None = None,
@@ -179,20 +199,70 @@ def parse_f4_response(text: str) -> dict[str, Any]:
     return {"targets": predictions, "abstain": False, "reason": ""}
 
 
+def _image_data(part: dict[str, Any]) -> tuple[str, str]:
+    url = str((part.get("image_url") or {}).get("url") or "")
+    match = re.fullmatch(r"data:([^;]+);base64,(.+)", url, flags=re.DOTALL)
+    if not match:
+        raise ValueError("OAuth vision requests require base64 data-image URLs")
+    return match.group(1), match.group(2)
+
+
+def _oauth_messages(messages: list[dict[str, Any]], dialect: str) -> list[dict[str, Any]]:
+    converted = []
+    for message in messages:
+        content = message.get("content") or ""
+        parts = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        output = []
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                output.append({"type": "text", "text": str(part.get("text") or "")})
+            elif part.get("type") == "image_url":
+                media_type, data = _image_data(part)
+                if dialect == "anthropic":
+                    output.append({"type": "image", "source": {"type": "base64",
+                                   "media_type": media_type, "data": data}})
+                else:
+                    output.append({"type": "image", "mime_type": media_type, "data": data})
+        if dialect == "anthropic":
+            converted.append({"role": message.get("role", "user"), "content": output})
+        else:
+            converted.append({"type": "user_input" if message.get("role", "user") == "user" else "model_output",
+                              "content": output})
+    return converted
+
+
 def request_chat(request: ModelRequest, messages: list[dict[str, Any]],
                  transport: Callable[..., tuple[int, dict[str, Any], float]] | None = None) -> dict[str, Any]:
+    provider = request.spec.provider
     payload: dict[str, Any] = {"model": request.spec.model, "messages": messages, "seed": SEED,
                                "temperature": 0, "max_tokens": request.max_tokens}
-    if request.spec.provider == "local":
-        payload["chat_template_kwargs"] = {"enable_thinking": request.thinking}
-    body = canonical_json(payload).encode("utf-8")
+    endpoint = request.spec.endpoint.rstrip("/") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
     if request.spec.api_key:
         headers["Authorization"] = "Bearer " + request.spec.api_key
+    if provider == "local":
+        payload["chat_template_kwargs"] = {"enable_thinking": request.thinking}
+    elif provider == "xai-oauth":
+        headers.update({"X-XAI-Token-Auth": "xai-grok-cli",
+                        "x-authenticateresponse": "authenticate-response",
+                        "x-grok-client-mode": "headless", "x-grok-client-version": "1.0.67",
+                        "x-grok-client-identifier": "grok-shell"})
+    elif provider == "minimax-oauth":
+        payload = {"model": request.spec.model, "max_tokens": request.max_tokens,
+                   "messages": _oauth_messages(messages, "anthropic")}
+        endpoint = request.spec.endpoint.rstrip("/") + "/v1/messages"
+        headers.update({"x-api-key": request.spec.api_key, "anthropic-version": "2023-06-01"})
+    elif provider == "google-ai-ultra":
+        payload = {"model": request.spec.model, "input": _oauth_messages(messages, "google"),
+                   "store": False, "stream": False,
+                   "generation_config": {"max_output_tokens": request.max_tokens}}
+        endpoint = request.spec.endpoint
+    body = canonical_json(payload).encode("utf-8")
     started = time.perf_counter()
     if transport is None:
-        http_request = urllib.request.Request(request.spec.endpoint.rstrip("/") + "/chat/completions",
-                                              data=body, headers=headers, method="POST")
+        http_request = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(http_request, timeout=request.timeout) as response:
                 status, response_data = response.status, json.loads(response.read().decode("utf-8"))
@@ -205,6 +275,19 @@ def request_chat(request: ModelRequest, messages: list[dict[str, Any]],
         status, response_data, elapsed = transport(request, messages, payload)
     if status != 200:
         raise RuntimeError(f"Vision request failed with HTTP {status}: {response_data.get('error', '')}"[:700])
+    if provider == "minimax-oauth":
+        content = " ".join(str(part.get("text", "")) for part in response_data.get("content", [])
+                           if isinstance(part, dict) and part.get("type") == "text")
+        return {"content": content, "tool_calls": [], "reasoning_content": "",
+                "usage": response_data.get("usage") or {}, "latency_seconds": elapsed,
+                "http_status": status, "finish_reason": response_data.get("stop_reason")}
+    if provider == "google-ai-ultra":
+        content = "".join(str(part.get("text", "")) for step in response_data.get("steps", [])
+                          if step.get("type") == "model_output" for part in step.get("content", [])
+                          if isinstance(part, dict) and part.get("type") == "text")
+        return {"content": content, "tool_calls": [], "reasoning_content": "",
+                "usage": response_data.get("usage") or {}, "latency_seconds": elapsed,
+                "http_status": status, "finish_reason": response_data.get("status")}
     choice = (response_data.get("choices") or [{}])[0]
     message = choice.get("message") or {}
     content = message.get("content") or ""
