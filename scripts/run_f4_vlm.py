@@ -279,8 +279,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("Use --provider with an exact model ID")
         provider = DEFAULT_MODELS[args.model][0]
     api_key = os.environ.get(args.api_key_env, "") if args.api_key_env else None
-    spec = resolve_provider(args.model if args.provider else provider,
-                            args.model if args.provider else "", args.endpoint, api_key, args.config)
+    spec = (resolve_provider(provider, args.model, args.endpoint, api_key, args.config)
+            if args.provider else resolve_provider(args.model, "", args.endpoint, api_key, args.config))
     spec = resolve_served_local_model(spec)
     rows = stratified_subset(read_jsonl(args.ground_truth), args.max_per_work)
     if args.limit is not None:

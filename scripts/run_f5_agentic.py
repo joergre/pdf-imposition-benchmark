@@ -174,8 +174,8 @@ def main(argv: list[str] | None = None) -> int:
     if not provider:
         raise ValueError("Use --provider with an exact model ID")
     api_key = os.environ.get(args.api_key_env, "") if args.api_key_env else None
-    spec = resolve_provider(args.model if args.provider else provider,
-                            args.model if args.provider else "", args.endpoint, api_key, args.config)
+    spec = (resolve_provider(provider, args.model, args.endpoint, api_key, args.config)
+            if args.provider else resolve_provider(args.model, "", args.endpoint, api_key, args.config))
     spec = resolve_served_local_model(spec)
     request = ModelRequest(spec, args.thinking, args.timeout, args.max_tokens,
                            args.input_cost_per_million, args.output_cost_per_million)

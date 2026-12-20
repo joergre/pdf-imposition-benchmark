@@ -11,6 +11,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 
+import run_f4_vlm  # noqa: E402
+import run_f5_agentic  # noqa: E402
 from benchmark_common import (SEED, append_jsonl, box_iou, inclusion_recall,  # noqa: E402
                               load_resume_keys, normalized_box, percentile,
                               prediction_key, read_jsonl, stratified_subset, git_commit)
@@ -85,6 +87,34 @@ def test_response_parsing_and_deepinfra_resolution(monkeypatch):
     assert spec.api_key == "test-only"
     assert "deepinfra" in spec.endpoint
     assert "grok-4.7" in DEFAULT_MODELS
+
+
+@pytest.mark.parametrize("runner", [run_f4_vlm, run_f5_agentic], ids=["f4", "f5"])
+@pytest.mark.parametrize(("provider", "model"), [
+    ("local", "/opt/models/custom-vlm"),
+    ("xai-oauth", "grok-4.7"),
+])
+def test_runner_forwards_explicit_provider_and_model(runner, provider, model, tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_resolve_provider(provider_arg, model_arg="", endpoint=None, api_key=None, config_path=None):
+        captured.update(provider=provider_arg, model=model_arg, endpoint=endpoint,
+                        api_key=api_key, config_path=config_path)
+        return run_f4_vlm.ModelSpec(provider_arg, model_arg, endpoint or "http://test.invalid/v1",
+                                    api_key or "")
+
+    monkeypatch.setattr(runner, "resolve_provider", fake_resolve_provider)
+    monkeypatch.setattr(runner, "resolve_served_local_model", lambda spec: spec)
+    ground_truth = tmp_path / "ground_truth.jsonl"
+    ground_truth.write_text("", encoding="utf-8")
+    output = tmp_path / "predictions.jsonl"
+
+    result = runner.main(["--ground-truth", str(ground_truth), "--corpus-dir", str(tmp_path),
+                          "--output", str(output), "--provider", provider, "--model", model])
+
+    assert result == 0
+    assert captured["provider"] == provider
+    assert captured["model"] == model
 
 
 def test_agent_preview_commit_abstain_and_quarantine():
