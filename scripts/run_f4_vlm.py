@@ -36,6 +36,17 @@ Return ONLY one JSON object with schema:
 Coordinates are normalized 0..1, include the complete readable page with minimal surrounding gutter, and preserve target_page order.
 Class: {class_name}. Expected target pages: {target_pages}. For 2->1 (90°), cut_rotation is normally 270 and rotation 90.
 Do not transcribe the work. If geometry cannot be estimated reliably, set abstain=true and targets=[]."""
+PARTITION_PROMPT = """Inspect this scanned source sheet. The gray rulers on all four edges are percentages of the original sheet.
+Return ONLY one JSON object with schema:
+{{"targets":[{{"target_page":integer,"box":[x0,y0,x1,y1],"cut_rotation":0|90|180|270,"rotation":0|90|180|270}}],"abstain":boolean,"reason":string}}
+Return physical sheet partitions, not margin-trimmed text blocks. Do NOT trim white margins to the narrow text block.
+Every box is normalized 0..1 on the physical source sheet and extends to the applicable sheet edges and fold lines:
+- 1->1: exactly [0.0,0.0,1.0,1.0].
+- 2->1: split at the fold; each box spans the full sheet height or width and extends from 0 to 1 on the uncut axis.
+- 4->1: use the four physical sheet quadrants, including all white page margins up to the outer sheet edges and fold lines.
+Preserve target_page order. Class: {class_name}. Expected target pages: {target_pages}.
+For 2->1 (90°), cut_rotation is normally 270 and rotation 90.
+Do not transcribe the work. If geometry cannot be estimated reliably, set abstain=true and targets=[]."""
 DEFAULT_INPUT_COST = 0.0
 DEFAULT_OUTPUT_COST = 0.0
 
@@ -312,23 +323,33 @@ def usage_cost(response: dict[str, Any], request: ModelRequest) -> tuple[float, 
                   "provider_estimated_cost": estimated if isinstance(estimated, (int, float)) else None}
 
 
+def prompt_for_mode(row: dict[str, Any], prompt_mode: str) -> str:
+    """Format the selected prompt without changing the legacy default template."""
+    template = PROMPT if prompt_mode == "default" else PARTITION_PROMPT if prompt_mode == "partition" else None
+    if template is None:
+        raise ValueError(f"Unknown prompt mode: {prompt_mode}")
+    return template.format(class_name=row["class"],
+                           target_pages=[int(target["target_page"]) for target in row["targets"]])
+
+
 def process_row(row: dict[str, Any], page: fitz.Page, request: ModelRequest,
-                image_dir: Path | None = None) -> dict[str, Any]:
+                image_dir: Path | None = None, prompt_mode: str = "default") -> dict[str, Any]:
     image = render_ruler(page)
     if image_dir:
         image_dir.mkdir(parents=True, exist_ok=True)
         image.save(image_dir / f"{row['work_id']}_p{int(row['source_page']):04d}.png")
-    prompt = PROMPT.format(class_name=row["class"],
-                           target_pages=[int(target["target_page"]) for target in row["targets"]])
+    prompt = prompt_for_mode(row, prompt_mode)
     messages = [{"role": "user", "content": [{"type": "text", "text": prompt},
                  {"type": "image_url", "image_url": {"url": png_data_url(image)}}]}]
     response = request_chat(request, messages)
     parsed = parse_f4_response(response["content"])
     cost, usage = usage_cost(response, request)
-    record = base_record(row, "F4", "vlm_ruler", response["latency_seconds"],
+    variant = "vlm_ruler" if prompt_mode == "default" else "vlm_ruler_partition"
+    record = base_record(row, "F4", variant, response["latency_seconds"],
                          request.spec.model, request.thinking)
     record.update({"provider": request.spec.provider, "predictions": parsed["targets"],
                    "abstained": parsed["abstain"], "abstain_reason": parsed["reason"],
+                   "prompt_mode": prompt_mode,
                    "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                    "usage": usage, "cost_usd": round(cost, 10), "http_status": response["http_status"],
                    "finish_reason": response["finish_reason"],
@@ -355,6 +376,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input-cost-per-million", type=float, default=0.0)
     parser.add_argument("--output-cost-per-million", type=float, default=0.0)
     parser.add_argument("--image-dir", type=Path)
+    parser.add_argument("--prompt-mode", choices=("default", "partition"), default="default")
     args = parser.parse_args(argv)
     provider = args.provider or ("local" if args.model == "qwen4-local" else "")
     if not provider:
@@ -375,10 +397,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for row in rows:
             for thinking in ((False, True) if args.both_thinking else (args.thinking,)):
-                prompt = PROMPT.format(class_name=row["class"],
-                                       target_pages=[int(t["target_page"]) for t in row["targets"]])
+                prompt = prompt_for_mode(row, args.prompt_mode)
                 probe = {"work_id": row["work_id"], "source_page": row["source_page"], "model": spec.model,
-                         "thinking": thinking, "prompt_sha256": __import__("hashlib").sha256(prompt.encode()).hexdigest()}
+                         "thinking": thinking, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
                 from benchmark_common import prediction_key
                 if prediction_key(probe) in done:
                     skipped += 1
@@ -390,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
                     request = ModelRequest(spec, thinking, args.timeout, args.max_tokens,
                                            args.input_cost_per_million, args.output_cost_per_million)
                     record = process_row(row, documents[row["work_id"]][int(row["source_page"]) - 1],
-                                         request, args.image_dir)
+                                         request, args.image_dir, args.prompt_mode)
                     written += int(append_jsonl(args.output, record))
                     done.add(prediction_key(record))
                     print("F4 " + json.dumps({"work_id": row["work_id"], "page": row["source_page"],
@@ -399,8 +420,10 @@ def main(argv: list[str] | None = None) -> int:
                           "abstained": record["abstained"], "cost_usd": record["cost_usd"]}), flush=True)
                 except Exception as exc:
                     failures += 1
-                    record = base_record(row, "F4", "vlm_ruler", 0, spec.model, thinking)
+                    variant = "vlm_ruler" if args.prompt_mode == "default" else "vlm_ruler_partition"
+                    record = base_record(row, "F4", variant, 0, spec.model, thinking)
                     record.update({"provider": spec.provider, "predictions": [], "error": str(exc)[:700],
+                                   "prompt_mode": args.prompt_mode,
                                    "prompt_sha256": probe["prompt_sha256"], "abstained": True,
                                    "abstain_reason": "request_or_parse_failure"})
                     append_jsonl(args.output, record)
@@ -413,6 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     records = read_jsonl(args.output)
     latencies = [float(row["latency_seconds"]) for row in records if row.get("latency_seconds")]
     summary = {"seed": SEED, "provider": spec.provider, "model": spec.model, "selected_rows": len(rows),
+               "prompt_mode": args.prompt_mode,
                "written": written, "skipped": skipped, "failures": failures,
                "wall_seconds": round(time.perf_counter() - started, 6),
                "p50_latency_seconds": percentile(latencies, 0.5), "p95_latency_seconds": percentile(latencies, 0.95),

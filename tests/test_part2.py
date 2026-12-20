@@ -29,6 +29,8 @@ from run_f2_f3_pod import (CANDIDATES, execute_adapter, normalize_prediction_doc
                            pod_plan)
 import run_f2_f3_pod  # noqa: E402
 import evaluate_part2  # noqa: E402
+import analyze_margin_effect  # noqa: E402
+import render_comparison_figure  # noqa: E402
 
 
 def test_commit_hash_can_be_injected_on_exported_worker(monkeypatch):
@@ -590,3 +592,166 @@ def test_oauth_request_dialect_headers_response_and_cost(provider, monkeypatch):
     assert usage["prompt_tokens"] == 11
     assert usage["completion_tokens"] == 3
     assert cost == pytest.approx((11 * 2 + 3 * 4) / 1_000_000)
+
+
+def _f4_cli_fixture(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    pdf = tmp_path / "work.pdf"
+    document = fitz.open()
+    page = document.new_page(width=200, height=300)
+    page.insert_text((50, 100), "sample")
+    document.save(pdf)
+    document.close()
+    row = {"class": "1->1", "work_id": "work", "source_page": 1,
+           "quell_pdf_sha256": hashlib.sha256(pdf.read_bytes()).hexdigest(),
+           "targets": [{"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+    ground_truth = tmp_path / "gt.jsonl"
+    ground_truth.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    return ground_truth
+
+
+@pytest.mark.parametrize("mode", ["default", "partition"])
+def test_f4_prompt_mode_changes_only_the_partition_variant(tmp_path, monkeypatch, mode):
+    ground_truth = _f4_cli_fixture(tmp_path)
+    monkeypatch.setenv("BENCHMARK_COMMIT", "test-commit")
+    monkeypatch.setattr(run_f4_vlm, "resolve_provider",
+                        lambda *args, **kwargs: run_f4_vlm.ModelSpec("local", "test-model", "http://test.invalid/v1", ""))
+    monkeypatch.setattr(run_f4_vlm, "resolve_served_local_model", lambda spec: spec)
+    monkeypatch.setattr(run_f4_vlm, "request_chat", lambda request, messages: {
+        "content": '{"targets":[{"target_page":1,"box":[0,0,1,1],"cut_rotation":0,"rotation":0}],"abstain":false}',
+        "latency_seconds": 0.1, "usage": {}, "http_status": 200, "finish_reason": "stop",
+        "reasoning_content": "",
+    })
+    output = tmp_path / f"{mode}.jsonl"
+    result = run_f4_vlm.main(["--ground-truth", str(ground_truth), "--corpus-dir", str(tmp_path),
+                              "--output", str(output), "--prompt-mode", mode])
+    assert result == 0
+    record = read_jsonl(output)[0]
+    assert record["prompt_mode"] == mode
+    if mode == "default":
+        assert record["variant"] == "vlm_ruler"
+        assert record["prompt_sha256"] == "bd3793d5c5ddd46ffeb462c41c04427831a7b8d401c6397e50221f02b901a5c2"
+    else:
+        assert record["variant"] == "vlm_ruler_partition"
+        assert record["prompt_sha256"] != "bd3793d5c5ddd46ffeb462c41c04427831a7b8d401c6397e50221f02b901a5c2"
+
+
+def test_topology_em_ignores_box_iou_but_requires_topology_and_rotation():
+    truth = {"work_id": "w", "source_page": 1, "class": "2->1", "targets": [
+        {"target_page": 1, "box": [0, 0, 0.5, 1], "cut_rotation": 270, "rotation": 90},
+        {"target_page": 2, "box": [0.5, 0, 1, 1], "cut_rotation": 270, "rotation": 90},
+    ]}
+    prediction = {"work_id": "w", "source_page": 1, "predictions": [
+        {"target_page": 1, "box": [0.02, 0.02, 0.48, 0.98], "cut_rotation": 630, "rotation": 450},
+        {"target_page": 2, "box": [0.52, 0.02, 0.98, 0.98], "cut_rotation": -90, "rotation": -270},
+    ]}
+    assert all(box_iou(p["box"], t["box"]) < 0.90
+               for p, t in zip(prediction["predictions"], truth["targets"]))
+    assert analyze_margin_effect.topology_em_sheet([truth], [prediction]) == {("w", 1): 1}
+    prediction["predictions"][0]["rotation"] = 0
+    assert analyze_margin_effect.topology_em_sheet([truth], [prediction]) == {("w", 1): 0}
+
+
+def test_real_ink_clip_distinguishes_white_margin_from_clipped_text():
+    from PIL import Image, ImageDraw
+    image = Image.new("L", (200, 200), 255)
+    ImageDraw.Draw(image).rectangle((70, 60, 129, 139), fill=0)
+    truth = {"work_id": "w", "source_page": 1, "class": "1->1", "targets": [
+        {"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+
+    def prediction(box):
+        return {"work_id": "w", "source_page": 1, "predictions": [
+            {"target_page": 1, "box": box, "cut_rotation": 0, "rotation": 0}]}
+
+    tight = prediction([0.30, 0.25, 0.70, 0.75])
+    assert inclusion_recall(tight["predictions"][0]["box"], truth["targets"][0]["box"]) < 0.98
+    tight_result = analyze_margin_effect.analyze_run([truth], [tight], lambda key: image)
+    assert tight_result["real_ink_clip_rate_targets"] == 0.0
+    assert tight_result["real_ink_clip_rate_sheets"] == 0.0
+
+    clipped = prediction([0.30, 0.25, 0.50, 0.75])
+    clipped_result = analyze_margin_effect.analyze_run([truth], [clipped], lambda key: image)
+    assert clipped_result["real_ink_clip_rate_targets"] == 1.0
+    assert clipped_result["real_ink_clip_rate_sheets"] == 1.0
+
+
+def test_margin_analysis_counts_missing_duplicate_and_unexpected_targets_as_clipped():
+    from PIL import Image
+    truth = {"work_id": "w", "source_page": 1, "class": "1->1", "targets": [
+        {"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+    image = Image.new("L", (100, 100), 255)
+    missing = {"work_id": "w", "source_page": 1, "predictions": []}
+    result = analyze_margin_effect.analyze_run([truth], [missing], lambda key: image)
+    assert result["topology_em_sheet"] == 0.0
+    assert result["real_ink_clip_rate_targets"] == 1.0
+    duplicate_and_unexpected = {"work_id": "w", "source_page": 1, "predictions": [
+        {"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0},
+        {"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0},
+        {"target_page": 2, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0},
+    ]}
+    result = analyze_margin_effect.analyze_run([truth], [duplicate_and_unexpected], lambda key: image)
+    assert result["topology_em_sheet"] == 0.0
+    assert result["targets"] == 3
+    assert result["real_ink_clipped_targets"] == 2
+    assert result["real_ink_clip_rate_sheets"] == 1.0
+
+
+def test_margin_analysis_cli_uses_ruler_free_png_and_writes_reports(tmp_path):
+    from PIL import Image, ImageDraw
+    truth = {"work_id": "w", "source_page": 1, "class": "1->1", "quell_pdf_sha256": "unused-with-png",
+             "targets": [{"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+    prediction = {"work_id": "w", "source_page": 1, "predictions": [
+        {"target_page": 1, "box": [0.3, 0.25, 0.7, 0.75], "cut_rotation": 0, "rotation": 0}]}
+    (tmp_path / "gt.jsonl").write_text(json.dumps(truth) + "\n", encoding="utf-8")
+    (tmp_path / "pred.jsonl").write_text(json.dumps(prediction) + "\n", encoding="utf-8")
+    image_dir = tmp_path / "images"
+    image_dir.mkdir()
+    image = Image.new("L", (200, 200), 255)
+    ImageDraw.Draw(image).rectangle((70, 60, 129, 139), fill=0)
+    image.save(image_dir / "w_p0001.png")
+    assert analyze_margin_effect.main(["--ground-truth", str(tmp_path / "gt.jsonl"),
+                                       "--corpus-dir", str(tmp_path), "--image-dir", str(image_dir),
+                                       "--max-per-work", "1", "--predictions", f"tight={tmp_path / 'pred.jsonl'}",
+                                       "--output-json", str(tmp_path / "analysis.json"),
+                                       "--output-md", str(tmp_path / "analysis.md")]) == 0
+    report = json.loads((tmp_path / "analysis.json").read_text(encoding="utf-8"))
+    assert report["source_render"] == {"dpi": 150, "colorspace": "grayscale", "ruler_margin": False}
+    assert report["runs"][0]["topology_em_sheet"] == 1.0
+    assert report["runs"][0]["real_ink_clip_rate_targets"] == 0.0
+    assert "Real ink clip" in (tmp_path / "analysis.md").read_text(encoding="utf-8")
+
+
+def test_comparison_figure_is_a_300_dpi_png(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    from PIL import Image
+    ground_truth, f4_rows, f4b_rows = [], [], []
+    for work_id, class_name, boxes in [
+        ("one", "1->1", [[0, 0, 1, 1]]),
+        ("two", "2->1", [[0, 0, 0.5, 1], [0.5, 0, 1, 1]]),
+        ("four", "4->1", [[0, 0, 0.5, 0.5], [0.5, 0, 1, 0.5],
+                            [0, 0.5, 0.5, 1], [0.5, 0.5, 1, 1]]),
+    ]:
+        document = fitz.open()
+        page = document.new_page(width=200, height=300)
+        page.insert_text((50, 100), work_id)
+        document.save(tmp_path / f"{work_id}.pdf")
+        document.close()
+        targets = [{"target_page": index + 1, "box": box, "cut_rotation": 0, "rotation": 0}
+                   for index, box in enumerate(boxes)]
+        truth = {"work_id": work_id, "source_page": 1, "class": class_name,
+                 "quell_pdf_sha256": hashlib.sha256((tmp_path / f"{work_id}.pdf").read_bytes()).hexdigest(),
+                 "targets": targets}
+        ground_truth.append(truth)
+        for rows, variant in ((f4_rows, "vlm_ruler"), (f4b_rows, "vlm_ruler_partition")):
+            rows.append({"work_id": work_id, "source_page": 1, "variant": variant,
+                         "predictions": [dict(target) for target in targets]})
+    for name, rows in (("gt", ground_truth), ("f4", f4_rows), ("f4b", f4b_rows)):
+        (tmp_path / f"{name}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    output = tmp_path / "comparison.png"
+    assert render_comparison_figure.main(["--ground-truth", str(tmp_path / "gt.jsonl"),
+                                          "--corpus-dir", str(tmp_path), "--f4-jsonl", str(tmp_path / "f4.jsonl"),
+                                          "--f4b-jsonl", str(tmp_path / "f4b.jsonl"), "--output-png", str(output)]) == 0
+    with Image.open(output) as result:
+        assert result.format == "PNG"
+        assert result.info["dpi"] == pytest.approx((300, 300), abs=0.1)
+        assert result.width >= 3000
