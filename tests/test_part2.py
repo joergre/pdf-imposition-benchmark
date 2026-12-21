@@ -1023,3 +1023,128 @@ def test_morning_pack_consolidates_metrics_on_exact_subset_intersection(tmp_path
     assert "## 4. SHA-256-Prüfsummen" in markdown
     assert hashlib.sha256(gt_path.read_bytes()).hexdigest() in markdown
     assert hashlib.sha256(figure.read_bytes()).hexdigest() in markdown
+
+
+def test_sheet_selectors_accept_work_page_and_prefer_printed_inner_sheets():
+    parse = render_comparison_figure._requested_groups
+    assert parse(["1->1=Meder_1982_DieResultatederUntersuchung:17"]) == {
+        "1->1": ("Meder_1982_DieResultatederUntersuchung", 17)}
+    assert parse(["2->1=work"]) == {"2->1": ("work", None)}
+    assert parse(["4->1=a:2", "2->1=b:8"]) == {"4->1": ("a", 2), "2->1": ("b", 8)}
+    assert parse(["one", "two", "four"]) == {"1->1": ("one", None), "2->1": ("two", None),
+                                             "4->1": ("four", None)}
+    for invalid in ("2->1=work:abc", "2->1=work:0", "9->9=work", "2->1=:3", "work"):
+        with pytest.raises(ValueError):
+            parse([invalid])
+
+    def sheet(work_id, page, class_name, boxes):
+        return {"work_id": work_id, "source_page": page, "class": class_name,
+                "quell_pdf_sha256": "unused",
+                "targets": [{"target_page": index + 1, "box": box, "cut_rotation": 0, "rotation": 0}
+                            for index, box in enumerate(boxes)]}
+
+    two_up = [[0, 0, 0.5, 1], [0.5, 0, 1, 1]]
+    four_up = [[0, 0, 0.5, 0.5], [0.5, 0, 1, 0.5], [0, 0.5, 0.5, 1], [0.5, 0.5, 1, 1]]
+    ground_truth = [sheet("inner", 1, "2->1", two_up), sheet("inner", 2, "2->1", two_up),
+                    sheet("inner", 17, "2->1", two_up),
+                    sheet("single", 1, "1->1", [[0, 0, 1, 1]]),
+                    sheet("single", 5, "1->1", [[0, 0, 1, 1]]),
+                    sheet("quad", 1, "4->1", four_up), sheet("quad", 2, "4->1", four_up)]
+    f4_rows = [{"work_id": row["work_id"], "source_page": row["source_page"],
+                "predictions": list(row["targets"])} for row in ground_truth]
+    f4b_rows = [dict(row) for row in f4_rows]
+
+    auto = render_comparison_figure.select_examples(ground_truth, f4_rows, f4b_rows)
+    assert [(example["group"], example["truth"]["work_id"], example["truth"]["source_page"])
+            for example in auto] == [("1->1", "single", 5), ("2->1", "inner", 2), ("4->1", "quad", 2)]
+
+    pinned = render_comparison_figure.select_examples(
+        ground_truth, f4_rows, f4b_rows, ["1->1=single:1", "2->1=inner:17", "4->1=quad:1"])
+    assert [example["truth"]["source_page"] for example in pinned] == [1, 17, 1]
+
+    with pytest.raises(ValueError):
+        render_comparison_figure.select_examples(ground_truth, f4_rows, f4b_rows, ["2->1=inner:99"])
+
+    assert render_comparison_figure.select_gutter_sheet(ground_truth)["truth"]["source_page"] == 2
+    assert render_comparison_figure.select_gutter_sheet(
+        ground_truth, ["2->1=inner:17"])["truth"]["source_page"] == 17
+    with pytest.raises(ValueError):
+        render_comparison_figure.select_gutter_sheet(ground_truth, ["1->1=single:5"])
+    with pytest.raises(ValueError):
+        render_comparison_figure.select_gutter_sheet([sheet("rot", 3, "2->1 (90°)", two_up)],
+                                                     ["2->1=rot:3"])
+
+
+def test_f6_gutter_profile_panel_is_a_300_dpi_png_aligned_to_the_sheet(tmp_path, capsys):
+    fitz = pytest.importorskip("fitz")
+    from PIL import Image
+
+    document = fitz.open()
+    for _page_number in (1, 2):
+        page = document.new_page(width=400, height=560)
+        for line in range(40):
+            y = 60 + line * 12
+            page.insert_text((30, y), f"linke Seite Fliesstext Zeile {line:02d}", fontsize=8)
+            page.insert_text((270, y), f"rechte Seite Fliesstext {line:02d}", fontsize=8)
+    document.save(tmp_path / "work.pdf")
+    document.close()
+    sha = hashlib.sha256((tmp_path / "work.pdf").read_bytes()).hexdigest()
+    boxes = [[0.0, 0.0, 0.6, 1.0], [0.6, 0.0, 1.0, 1.0]]
+    rows = [{"work_id": "work", "source_page": page_number, "class": "2->1",
+             "quell_pdf_sha256": sha,
+             "targets": [{"target_page": index + 1, "box": box, "cut_rotation": 0, "rotation": 0}
+                         for index, box in enumerate(boxes)]}
+            for page_number in (1, 2)]
+    (tmp_path / "gt.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    output = tmp_path / "gutter.png"
+    assert render_comparison_figure.main([
+        "--mode", "f6_gutter_profile", "--ground-truth", str(tmp_path / "gt.jsonl"),
+        "--corpus-dir", str(tmp_path), "--output-png", str(output)]) == 0
+    assert "F6_GUTTER_PROFILE work page=2" in capsys.readouterr().out
+
+    with Image.open(output) as result:
+        assert result.format == "PNG"
+        assert result.info["dpi"] == pytest.approx((300, 300), abs=0.1)
+        assert result.width >= 1200 and result.height >= 1200
+
+    pinned_output = tmp_path / "gutter-pinned.png"
+    assert render_comparison_figure.main([
+        "--mode", "f6_gutter_profile", "--ground-truth", str(tmp_path / "gt.jsonl"),
+        "--corpus-dir", str(tmp_path), "--sheets", "2->1=work:1",
+        "--output-png", str(pinned_output)]) == 0
+    assert "F6_GUTTER_PROFILE work page=1" in capsys.readouterr().out
+    assert pinned_output.is_file()
+
+    with pytest.raises(SystemExit):
+        render_comparison_figure.main([
+            "--mode", "f6_gutter_profile", "--ground-truth", str(tmp_path / "gt.jsonl"),
+            "--corpus-dir", str(tmp_path), "--works", "2->1=work:1", "--sheets", "2->1=work:2",
+            "--output-png", str(tmp_path / "unused.png")])
+
+    example = render_comparison_figure.select_gutter_sheet(rows, ["2->1=work:2"])
+    canvas, metrics = render_comparison_figure.gutter_panel(example, tmp_path)
+    scan_width, scan_height = metrics["source_size"]
+    profile = render_comparison_figure.gutter_profile(
+        render_comparison_figure._render_source_150(example["truth"], tmp_path), "x")
+
+    assert profile["size"] == scan_width
+    assert float(profile["positions"][0]) > 0.0 and float(profile["positions"][-1]) < 1.0
+    assert metrics["search_window"] == (0.35, 0.65)
+    assert 0.35 <= metrics["x_f6"] <= 0.65
+    assert metrics["ground_truth_x"] == pytest.approx(0.6)
+    assert canvas.width == max(scan_width + 180, 1500)
+    assert canvas.height > scan_height
+
+    pixels = np.asarray(canvas.convert("RGB"))
+    margin = 90
+    corridor = tuple(int(channel) for channel in
+                     bytes.fromhex(render_comparison_figure.CORRIDOR_FILL.lstrip("#")))
+    probe = margin + int(0.45 * scan_width)
+    corridor_rows = [y for y in range(canvas.height)
+                     if tuple(int(value) for value in pixels[y, probe]) == corridor]
+    assert corridor_rows
+    columns = [x for x in range(canvas.width)
+               if tuple(int(value) for value in pixels[corridor_rows[0], x]) == corridor]
+    assert min(columns) == pytest.approx(margin + 0.35 * scan_width, abs=4)
+    assert max(columns) == pytest.approx(margin + 0.65 * scan_width, abs=4)
