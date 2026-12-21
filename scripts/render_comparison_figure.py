@@ -751,6 +751,63 @@ def select_failure_cases(ground_truth: Sequence[dict[str, Any]], f6_gemini_rows:
     return cases
 
 
+def _text_width(font: Any, text: str) -> int:
+    if hasattr(font, "getlength"):
+        return int(round(float(font.getlength(text))))
+    box = font.getbbox(text)
+    return int(box[2] - box[0])
+
+
+def _legend_rows(labels: Sequence[str], font: Any, canvas_width: int, *,
+                 swatch: int = 115, text_gap: int = 28, item_gap: int = 64,
+                 margin: int = 48) -> list[list[tuple[str, int]]]:
+    """Place legend items on one centered row, or two rows when one would clip.
+
+    A single row is preferred. The gap shrinks only when neither one nor two
+    rows fit. A label wider than the canvas itself stays at the left margin.
+    """
+    widths = [swatch + text_gap + _text_width(font, label) for label in labels]
+    usable = max(1, canvas_width - 2 * margin)
+
+    def span_width(start: int, stop: int, gap: int) -> int:
+        count = stop - start
+        if count <= 0:
+            return 0
+        return sum(widths[start:stop]) + gap * (count - 1)
+
+    def fitting_spans(gap: int) -> list[tuple[int, int]] | None:
+        if span_width(0, len(labels), gap) <= usable:
+            return [(0, len(labels))]
+        for index in range(1, len(labels)):
+            if (span_width(0, index, gap) <= usable and
+                    span_width(index, len(labels), gap) <= usable):
+                return [(0, index), (index, len(labels))]
+        return None
+
+    if not labels:
+        return []
+    spans = None
+    gap = item_gap
+    for gap in (item_gap, 32, 16, 8):
+        spans = fitting_spans(gap)
+        if spans is not None:
+            break
+    if spans is None:
+        gap = 8
+        split = (len(labels) + 1) // 2
+        spans = [(0, split), (split, len(labels))]
+    rows: list[list[tuple[str, int]]] = []
+    for start, stop in spans:
+        total = span_width(start, stop, gap)
+        x = margin if total > usable else max(margin, (canvas_width - total) // 2)
+        row: list[tuple[str, int]] = []
+        for index in range(start, stop):
+            row.append((labels[index], x))
+            x += widths[index] + gap
+        rows.append(row)
+    return rows
+
+
 def render_failure_panel(cases: Sequence[dict[str, Any]], corpus_dir: Path) -> Image.Image:
     """Render the three failure cases on ruler-free 300-DPI source scans.
 
@@ -798,13 +855,16 @@ def render_failure_panel(cases: Sequence[dict[str, Any]], corpus_dir: Path) -> I
         for line in case["captions"]:
             draw.text((x, y), str(line), fill="#222222", font=caption_font)
             y += 42
-    legend_y = 2190
-    legend_x = 120
-    for label in ["Ground truth"] + sorted(set(labels)):
-        color = COLORS.get(label.replace(" (vetoed)", ""), "#333333")
-        _dashed_line(draw, (legend_x, legend_y + 20), (legend_x + 115, legend_y + 20), color, 7, (22, 12))
-        draw.text((legend_x + 140, legend_y), label, fill="#111111", font=caption_font)
-        legend_x += 1050
+    legend_labels = ["Ground truth"] + sorted(set(labels))
+    legend_rows = _legend_rows(legend_labels, caption_font, canvas.width)
+    legend_top = 2190 if len(legend_rows) == 1 else 2076
+    for row_index, row in enumerate(legend_rows):
+        legend_y = legend_top + row_index * 56
+        for label, legend_x in row:
+            color = COLORS.get(label.replace(" (vetoed)", ""), "#333333")
+            _dashed_line(draw, (legend_x, legend_y + 16), (legend_x + 115, legend_y + 16),
+                         color, 7, (22, 12))
+            draw.text((legend_x + 143, legend_y), label, fill="#111111", font=caption_font)
     return canvas
 
 
