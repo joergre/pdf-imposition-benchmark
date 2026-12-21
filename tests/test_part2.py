@@ -1075,6 +1075,38 @@ def test_sheet_selectors_accept_work_page_and_prefer_printed_inner_sheets():
                                                      ["2->1=rot:3"])
 
 
+def test_printed_sheet_preference_applies_only_to_the_automatic_fallback(tmp_path):
+    fitz = pytest.importorskip("fitz")
+
+    document = fitz.open()
+    document.new_page(width=400, height=560)  # sheet 1 is not part of this check
+    blank_slot = document.new_page(width=400, height=560)
+    for line in range(40):
+        blank_slot.insert_text((270, 60 + line * 12), f"rechte Seite {line:02d}", fontsize=8)
+    printed = document.new_page(width=400, height=560)
+    for line in range(40):
+        printed.insert_text((30, 60 + line * 12), f"linke Seite {line:02d}", fontsize=8)
+        printed.insert_text((270, 60 + line * 12), f"rechte Seite {line:02d}", fontsize=8)
+    document.save(tmp_path / "work.pdf")
+    document.close()
+    sha = hashlib.sha256((tmp_path / "work.pdf").read_bytes()).hexdigest()
+    boxes = [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0]]
+    rows = [{"work_id": "work", "source_page": page_number, "class": "2->1",
+             "quell_pdf_sha256": sha,
+             "targets": [{"target_page": index + 1, "box": box, "cut_rotation": 0, "rotation": 0}
+                         for index, box in enumerate(boxes)]}
+            for page_number in (2, 3)]
+
+    assert render_comparison_figure.sheet_is_printed(rows[0], tmp_path) is False
+    assert render_comparison_figure.sheet_is_printed(rows[1], tmp_path) is True
+
+    is_printed = lambda row: render_comparison_figure.sheet_is_printed(row, tmp_path)  # noqa: E731
+    assert render_comparison_figure.select_gutter_sheet(rows, None, is_printed)["truth"]["source_page"] == 3
+    assert render_comparison_figure.select_gutter_sheet(
+        rows, ["2->1=work:2"], is_printed)["truth"]["source_page"] == 2
+    assert render_comparison_figure.select_gutter_sheet(rows)["truth"]["source_page"] == 2
+
+
 def test_f6_gutter_profile_panel_is_a_300_dpi_png_aligned_to_the_sheet(tmp_path, capsys):
     fitz = pytest.importorskip("fitz")
     from PIL import Image

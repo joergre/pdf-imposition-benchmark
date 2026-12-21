@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import fitz
 import numpy as np
@@ -42,6 +42,8 @@ GUTTER_CLASS = "2->1"
 RIGID_MIDPOINT = 0.5
 SOURCE_DPI = 150
 PANEL_DPI = 300
+# Mirrors run_f6_cascade.MAX_CLEAN_ACTIVITY: a region at or below it carries no text transitions.
+PRINTED_ACTIVITY_THRESHOLD = 0.01
 ACTIVITY_COLOR = "#1b1b1b"
 BRIGHTNESS_COLOR = "#4a4a4a"
 CORRIDOR_FILL = "#eaf1fb"
@@ -132,8 +134,25 @@ def _describe_request(request: tuple[str, int | None]) -> str:
     return work_id if page is None else f"{work_id}:{page}"
 
 
+def _pick_sheet(candidates: Sequence[dict[str, Any]], request: tuple[str, int | None] | None,
+                printed: Callable[[dict[str, Any]], bool] | None) -> dict[str, Any]:
+    """Pick the deterministic sheet, preferring printed ones in the fallback.
+
+    An explicitly pinned page is never filtered. Printedness is evaluated lazily in
+    the deterministic order, so a large ground truth costs only a few renders.
+    """
+    ordered = sorted(candidates, key=_sheet_sort_key)
+    if printed is None or (request is not None and request[1] is not None):
+        return ordered[0]
+    for row in ordered:
+        if printed(row):
+            return row
+    return ordered[0]
+
+
 def select_examples(ground_truth: Sequence[dict[str, Any]], f4_rows: Sequence[dict[str, Any]],
-                    f4b_rows: Sequence[dict[str, Any]], works: Sequence[str] | None = None
+                    f4b_rows: Sequence[dict[str, Any]], works: Sequence[str] | None = None,
+                    printed: Callable[[dict[str, Any]], bool] | None = None
                     ) -> list[dict[str, Any]]:
     """Pick one mutually predicted sheet per class, optionally pinned with --works."""
     f4_by_key = {_record_key(row): row for row in f4_rows}
@@ -151,14 +170,15 @@ def select_examples(ground_truth: Sequence[dict[str, Any]], f4_rows: Sequence[di
         if not candidates:
             detail = "" if request is None else f" and selector {_describe_request(request)}"
             raise ValueError(f"No jointly predicted source sheet available for {group}{detail}")
-        truth = sorted(candidates, key=_sheet_sort_key)[0]
+        truth = _pick_sheet(candidates, request, printed)
         key = _record_key(truth)
         selected.append({"group": group, "truth": truth, "f4": f4_by_key[key], "f4b": f4b_by_key[key]})
     return selected
 
 
 def select_f6_examples(ground_truth: Sequence[dict[str, Any]], f4b_rows: Sequence[dict[str, Any]],
-                       f6_rows: Sequence[dict[str, Any]], works: Sequence[str] | None = None
+                       f6_rows: Sequence[dict[str, Any]], works: Sequence[str] | None = None,
+                       printed: Callable[[dict[str, Any]], bool] | None = None
                        ) -> list[dict[str, Any]]:
     """Pick the three pinned F4b/F6 examples, one per topology group."""
     f4b_by_key = {_record_key(row): row for row in f4b_rows}
@@ -176,14 +196,15 @@ def select_f6_examples(ground_truth: Sequence[dict[str, Any]], f4b_rows: Sequenc
         if not candidates:
             raise ValueError(f"No jointly predicted source sheet available for {group} "
                              f"and work {_describe_request(request)}")
-        truth = sorted(candidates, key=_sheet_sort_key)[0]
+        truth = _pick_sheet(candidates, request, printed)
         key = _record_key(truth)
         selected.append({"group": group, "truth": truth, "f4b": f4b_by_key[key], "f6": f6_by_key[key]})
     return selected
 
 
 def select_gutter_sheet(ground_truth: Sequence[dict[str, Any]],
-                        sheets: Sequence[str] | None = None) -> dict[str, Any]:
+                        sheets: Sequence[str] | None = None,
+                        printed: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
     """Pick one non-rotated ``2->1`` sheet for the F6 gutter-profile panel."""
     requested = _requested_groups(sheets)
     unsupported = sorted(set(requested) - {GUTTER_CLASS})
@@ -206,7 +227,8 @@ def select_gutter_sheet(ground_truth: Sequence[dict[str, Any]],
     if not candidates:
         detail = "" if request is None else f" for {_describe_request(request)}"
         raise ValueError(f"No non-rotated 2->1 source sheet available{detail}")
-    return {"group": GUTTER_CLASS, "truth": sorted(candidates, key=_sheet_sort_key)[0]}
+    truth = _pick_sheet(candidates, request, printed)
+    return {"group": GUTTER_CLASS, "truth": truth}
 
 
 def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -259,6 +281,30 @@ def gutter_profile(image: Image.Image | np.ndarray, axis: str = "x") -> dict[str
             "window_minimum": minimum, "threshold": float(threshold),
             "window_argmin": (low + int(np.argmin(window)) + 0.5) / size,
             "bundsteg": bundsteg}
+
+
+def sheet_is_printed(truth: dict[str, Any], corpus_dir: Path,
+                     threshold: float = PRINTED_ACTIVITY_THRESHOLD) -> bool:
+    """True when both the left and the right inner region carry text transitions.
+
+    A sheet with one blank slot therefore counts as unprinted, which keeps the
+    automatic fallback on genuine body-text sheets. An unreadable source is
+    reported as unprinted instead of raising, so selection never fails on it.
+    """
+    import run_f6_cascade as f6
+
+    try:
+        source = _render_source_150(truth, corpus_dir)
+    except (FileNotFoundError, ValueError, IndexError, RuntimeError):
+        return False
+    activity, _brightness = f6._profiles(f6._gray_array(source), "x")
+    smoothed = f6._smooth(activity)
+    size = int(smoothed.size)
+    if size < 4:
+        return False
+    left = float(np.mean(smoothed[int(0.05 * size):int(0.40 * size)]))
+    right = float(np.mean(smoothed[int(0.60 * size):int(0.95 * size)]))
+    return left > threshold and right > threshold
 
 
 def _ground_truth_cut_x(truth: dict[str, Any]) -> float | None:
@@ -321,7 +367,7 @@ def _vertical_marker(draw: ImageDraw.ImageDraw, x: float, top: int, bottom: int,
 
 def _draw_curve_panel(draw: ImageDraw.ImageDraw, area: tuple[int, int, int, int],
                       positions: np.ndarray, values: np.ndarray, y_max: float, color: str,
-                      markers: Sequence[tuple[float, str, tuple[int, int] | None]],
+                      markers: Sequence[tuple[float, str, tuple[int, int] | None, int, int]],
                       corridor: tuple[float, float], band: tuple[float, float] | None,
                       threshold: float | None, tick_font: Any, value_format: str) -> None:
     left, top, right, bottom = area
@@ -348,8 +394,9 @@ def _draw_curve_panel(draw: ImageDraw.ImageDraw, area: tuple[int, int, int, int]
               for position, value in zip(positions, values)]
     if len(points) > 1:
         draw.line(points, fill=color, width=3, joint="curve")
-    for value, marker_color, pattern in markers:
-        _vertical_marker(draw, _panel_x(value, left, width), top, bottom, marker_color, 4, pattern)
+    for value, marker_color, pattern, _scan_width, panel_width in markers:
+        _vertical_marker(draw, _panel_x(value, left, width), top, bottom, marker_color,
+                         panel_width, pattern)
 
 
 def gutter_panel(example: dict[str, Any], corpus_dir: Path) -> tuple[Image.Image, dict[str, Any]]:
@@ -413,15 +460,14 @@ def gutter_panel(example: dict[str, Any], corpus_dir: Path) -> tuple[Image.Image
     draw.rectangle((margin, scan_top, margin + scan_width, scan_top + scan_height),
                    outline="#777777", width=2)
 
-    markers: list[tuple[float, str, tuple[int, int] | None]] = [
-        (x_f6, COLORS["F6 adaptive fold cut"], None),
-        (RIGID_MIDPOINT, COLORS["F4b rigid midpoint"], (22, 12)),
-    ]
+    markers: list[tuple[float, str, tuple[int, int] | None, int, int]] = []
     if gt_x is not None:
-        markers.append((gt_x, COLORS["Ground truth"], None))
-    for value, color, pattern in markers:
+        markers.append((gt_x, COLORS["Ground truth"], None, 11, 6))
+    markers.append((RIGID_MIDPOINT, COLORS["F4b rigid midpoint"], (22, 12), 5, 3))
+    markers.append((x_f6, COLORS["F6 adaptive fold cut"], None, 5, 4))
+    for value, color, pattern, marker_width, _panel_width in markers:
         _vertical_marker(draw, _panel_x(value, margin, scan_width), scan_top,
-                         scan_top + scan_height, color, 5, pattern)
+                         scan_top + scan_height, color, marker_width, pattern)
 
     plot_left, plot_width = margin, scan_width
     corridor = profile["search_window"]
@@ -549,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="three ordered work IDs or CLASS=WORK_ID[:PAGE] selectors")
     parser.add_argument("--sheets", nargs="+",
                         help="alias for --works; CLASS=WORK_ID[:PAGE] selectors")
+    parser.add_argument("--no-printed-filter", action="store_true",
+                        help="disable the printed-sheet preference of the automatic fallback")
     args = parser.parse_args(argv)
     if args.works and args.sheets:
         parser.error("--works and --sheets are mutually exclusive")
@@ -558,17 +606,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "f4b_vs_f6" and (args.f6_jsonl is None or args.f4b_jsonl is None):
         parser.error("--f4b-jsonl and --f6-jsonl are required with --mode f4b_vs_f6")
     ground_truth = read_jsonl(args.ground_truth)
+    printed: Callable[[dict[str, Any]], bool] | None = None
+    if not args.no_printed_filter:
+        printed = lambda row: sheet_is_printed(row, args.corpus_dir)  # noqa: E731
 
     if args.mode == "f4_vs_f4b":
         examples = select_examples(ground_truth, read_jsonl(args.f4_jsonl),
-                                   read_jsonl(args.f4b_jsonl), selectors)
+                                   read_jsonl(args.f4b_jsonl), selectors, printed)
         figure = render_figure(examples, args.corpus_dir, args.mode)
     elif args.mode == "f4b_vs_f6":
         examples = select_f6_examples(ground_truth, read_jsonl(args.f4b_jsonl),
-                                      read_jsonl(args.f6_jsonl), selectors)
+                                      read_jsonl(args.f6_jsonl), selectors, printed)
         figure = render_figure(examples, args.corpus_dir, args.mode)
     else:
-        example = select_gutter_sheet(ground_truth, selectors)
+        example = select_gutter_sheet(ground_truth, selectors, printed)
         figure, metrics = gutter_panel(example, args.corpus_dir)
         truth = example["truth"]
         print(f"F6_GUTTER_PROFILE {truth['work_id']} page={int(truth['source_page'])} "
