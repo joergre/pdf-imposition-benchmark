@@ -81,23 +81,44 @@ def real_ink_clip(image: Image.Image, truth_box: Sequence[float],
 
 def analyze_run(ground_truth: Sequence[dict[str, Any]], predictions: Sequence[dict[str, Any]],
                 image_loader: ImageLoader) -> dict[str, Any]:
-    """Analyze matched sheets; missing, duplicate and unexpected targets count as ink loss."""
+    """Analyze matched sheets; missing, duplicate and unexpected targets count as ink loss.
+
+    Every metric is reported twice: over all matched sheets and over the committed
+    sheets only, where committed means ``abstained == False``. An abstained sheet
+    carries no released prediction, so its missing targets inflate the all-sheets
+    clip rate without describing a committed cut.
+    """
     truth_by_key = {_record_key(row): row for row in ground_truth}
     matched_predictions = [row for row in predictions if _record_key(row) in truth_by_key]
     topology = topology_em_sheet(ground_truth, matched_predictions)
     target_clips: list[int] = []
     sheet_clips: list[int] = []
+    committed_target_clips: list[int] = []
+    committed_sheet_clips: list[int] = []
+    committed_sheets = 0
     details: list[dict[str, Any]] = []
 
     for prediction in matched_predictions:
         key = _record_key(prediction)
         truth = truth_by_key[key]
+        abstained = bool(prediction.get("abstained"))
+        committed_sheets += int(not abstained)
         predicted_targets = prediction.get("predictions") or []
         by_page: dict[int, list[dict[str, Any]]] = {}
         for index, target in enumerate(predicted_targets):
             page = int(target.get("target_page", index + 1))
             by_page.setdefault(page, []).append(target)
         sheet_values: list[int] = []
+
+        def record_clip(value: int, detail: dict[str, Any]) -> None:
+            """Append one target-level clip value to the all and committed ledgers."""
+            detail["abstained"] = abstained
+            target_clips.append(int(value))
+            sheet_values.append(int(value))
+            if not abstained:
+                committed_target_clips.append(int(value))
+            details.append(detail)
+
         for target in truth["targets"]:
             page = int(target["target_page"])
             candidates = by_page.get(page, [])
@@ -110,37 +131,45 @@ def analyze_run(ground_truth: Sequence[dict[str, Any]], predictions: Sequence[di
                 predicted = candidates[0]
                 clipped, diagnostics = real_ink_clip(image_loader(key), target["box"], predicted["box"])
                 detail.update({"missing_prediction": False, "unexpected_prediction": False,
-                               "real_ink_clip": int(clipped), **diagnostics})
-            target_clips.append(int(clipped))
-            sheet_values.append(int(clipped))
-            details.append(detail)
+                               "real_ink_clip": int(clipped),
+                               "predicted_box": [float(value) for value in predicted["box"]],
+                               **diagnostics})
+            record_clip(int(clipped), detail)
             # Every duplicate after the first is an unexpected target.
             for duplicate in candidates[1:]:
-                target_clips.append(1)
-                sheet_values.append(1)
-                details.append({"work_id": key[0], "source_page": key[1], "target_page": page,
+                record_clip(1, {"work_id": key[0], "source_page": key[1], "target_page": page,
                                 "missing_prediction": False, "unexpected_prediction": True,
-                                "duplicate_prediction": True, "real_ink_clip": 1})
+                                "duplicate_prediction": True, "real_ink_clip": 1,
+                                "predicted_box": [float(value) for value in duplicate["box"]]})
         truth_pages = {int(target["target_page"]) for target in truth["targets"]}
         for page, candidates in by_page.items():
             if page in truth_pages:
                 continue
-            for _unexpected in candidates:
-                target_clips.append(1)
-                sheet_values.append(1)
-                details.append({"work_id": key[0], "source_page": key[1], "target_page": page,
+            for unexpected in candidates:
+                record_clip(1, {"work_id": key[0], "source_page": key[1], "target_page": page,
                                 "missing_prediction": False, "unexpected_prediction": True,
-                                "real_ink_clip": 1})
+                                "real_ink_clip": 1,
+                                "predicted_box": [float(value) for value in unexpected["box"]]})
         sheet_clips.append(int(any(sheet_values)))
+        if not abstained:
+            committed_sheet_clips.append(int(any(sheet_values)))
 
     return {
         "sheets": len(matched_predictions),
         "targets": len(target_clips),
+        "committed_sheets": committed_sheets,
+        "committed_definition": "abstained == False",
         "topology_em_sheet": float(np.mean(list(topology.values()))) if topology else None,
         "real_ink_clip_rate_targets": float(np.mean(target_clips)) if target_clips else None,
         "real_ink_clip_rate_sheets": float(np.mean(sheet_clips)) if sheet_clips else None,
         "real_ink_clipped_targets": sum(target_clips),
         "real_ink_clipped_sheets": sum(sheet_clips),
+        "real_ink_clip_rate_targets_committed": (float(np.mean(committed_target_clips))
+                                                 if committed_target_clips else None),
+        "real_ink_clip_rate_sheets_committed": (float(np.mean(committed_sheet_clips))
+                                                if committed_sheet_clips else None),
+        "real_ink_clip_targets_committed": sum(committed_target_clips),
+        "real_ink_clip_sheets_committed": sum(committed_sheet_clips),
         "details": details,
     }
 
@@ -178,13 +207,17 @@ def markdown_report(report: dict[str, Any]) -> str:
         "Topology EM ignores box IoU but requires the exact unique target-page set and exact rotations modulo 360.",
         "Real ink clip inspects GT minus prediction on ruler-free 150-DPI grayscale source sheets. "
         "A matched target is clipped when at least 15 dark pixels and at least 0.2% of the GT box's dark pixels are removed. "
-        "Missing, duplicate and unexpected targets count as clipped.", "",
-        "| Run | Sheets | Targets | Topology EM sheet | Real ink clip targets | Real ink clip sheets |",
-        "|---|---:|---:|---:|---:|---:|",
+        "Missing, duplicate and unexpected targets count as clipped.",
+        "Committed columns restrict every metric to sheets with `abstained == False`.", "",
+        "| Run | Sheets | Targets | Topology EM sheet | Real ink clip targets | Real ink clip sheets | "
+        "Committed sheets | Real ink clip targets committed | Real ink clip sheets committed |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for run in report["runs"]:
         lines.append(f"| {run['name']} | {run['sheets']} | {run['targets']} | {run['topology_em_sheet']} | "
-                     f"{run['real_ink_clip_rate_targets']} | {run['real_ink_clip_rate_sheets']} |")
+                     f"{run['real_ink_clip_rate_targets']} | {run['real_ink_clip_rate_sheets']} | "
+                     f"{run.get('committed_sheets')} | {run.get('real_ink_clip_rate_targets_committed')} | "
+                     f"{run.get('real_ink_clip_rate_sheets_committed')} |")
     return "\n".join(lines) + "\n"
 
 

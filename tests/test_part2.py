@@ -847,6 +847,301 @@ def test_margin_analysis_counts_missing_duplicate_and_unexpected_targets_as_clip
     assert result["targets"] == 3
     assert result["real_ink_clipped_targets"] == 2
     assert result["real_ink_clip_rate_sheets"] == 1.0
+    # Sheets without an abstention flag are committed.
+    assert result["committed_sheets"] == 1
+    assert result["real_ink_clip_targets_committed"] == 2
+    assert result["real_ink_clip_sheets_committed"] == 1
+
+
+def test_committed_ink_clip_excludes_abstained_sheets():
+    from PIL import Image
+    truth = {"work_id": "w", "source_page": 1, "class": "1->1", "targets": [
+        {"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+    image = Image.new("L", (100, 100), 255)
+    truths = [{**truth, "source_page": page} for page in (1, 2)]
+    committed = {"work_id": "w", "source_page": 1, "abstained": False, "predictions": [
+        {"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+    abstained = {"work_id": "w", "source_page": 2, "abstained": True, "predictions": []}
+    result = analyze_margin_effect.analyze_run(truths, [committed, abstained], lambda key: image)
+    assert result["sheets"] == 2 and result["committed_sheets"] == 1
+    assert result["real_ink_clipped_sheets"] == 1
+    assert result["real_ink_clip_sheets_committed"] == 0
+    assert result["real_ink_clip_targets_committed"] == 0
+    assert result["real_ink_clip_rate_sheets_committed"] == 0.0
+    assert {detail["abstained"] for detail in result["details"]} == {False, True}
+    markdown = analyze_margin_effect.markdown_report({"runs": [{"name": "run", **result}]})
+    assert "Real ink clip targets committed" in markdown
+    assert "abstained == False" in markdown
+
+
+def test_forensics_classifies_fold_margin_reference_and_topology():
+    import forensics_ink_clip
+    from PIL import Image, ImageDraw
+
+    truth = {"work_id": "w", "source_page": 1, "class": "2->1", "targets": [
+        {"target_page": 1, "box": [0, 0, 0.6, 1], "cut_rotation": 0, "rotation": 0},
+        {"target_page": 2, "box": [0.6, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+
+    def clipped_targets(image, prediction):
+        details = analyze_margin_effect.analyze_run([truth], [prediction], lambda key: image)["details"]
+        return forensics_ink_clip.classify_sheet(truth, prediction,
+                                                 [detail for detail in details if detail["real_ink_clip"]],
+                                                 lambda key: image)
+
+    fold_image = Image.new("L", (200, 200), 255)
+    ImageDraw.Draw(fold_image).rectangle((20, 20, 179, 179), outline=0, width=2)
+    fold_prediction = {"work_id": "w", "source_page": 1, "abstained": False, "split_class": "2->1",
+                       "split_axes": {"x": 0.5}, "predictions": [
+                           {"target_page": 1, "box": [0, 0, 0.5, 1], "cut_rotation": 0, "rotation": 0},
+                           {"target_page": 2, "box": [0.5, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+    fold_sheet = clipped_targets(fold_image, fold_prediction)
+    assert fold_sheet["cause"] == forensics_ink_clip.CAUSE_FOLD
+    assert fold_sheet["axis_deltas"] == {"x": -0.1}
+
+    marginal_image = Image.new("L", (200, 200), 255)
+    ImageDraw.Draw(marginal_image).rectangle((2, 90, 10, 110), fill=0)
+    marginal_prediction = {"work_id": "w", "source_page": 1, "abstained": False, "split_class": "2->1",
+                           "split_axes": {"x": 0.6}, "predictions": [
+                               {"target_page": 1, "box": [0.02, 0, 0.6, 1], "cut_rotation": 0, "rotation": 0},
+                               {"target_page": 2, "box": [0.6, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+    assert clipped_targets(marginal_image, marginal_prediction)["cause"] == forensics_ink_clip.CAUSE_MARGINAL
+
+    reference_image = Image.new("L", (200, 200), 255)
+    ImageDraw.Draw(reference_image).rectangle((5, 5, 70, 195), fill=0)
+    reference_prediction = {"work_id": "w", "source_page": 1, "abstained": False, "split_class": "2->1",
+                            "split_axes": {"x": 0.6}, "predictions": [
+                                {"target_page": 1, "box": [0.25, 0, 0.6, 1], "cut_rotation": 0, "rotation": 0},
+                                {"target_page": 2, "box": [0.6, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+    assert clipped_targets(reference_image, reference_prediction)["cause"] == forensics_ink_clip.CAUSE_REFERENCE
+
+    topology_prediction = {"work_id": "w", "source_page": 1, "abstained": False, "split_class": "1->1",
+                           "split_axes": {}, "predictions": [
+                               {"target_page": 1, "box": [0, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+    topology_sheet = clipped_targets(fold_image, topology_prediction)
+    assert topology_sheet["cause"] == forensics_ink_clip.CAUSE_TOPOLOGY
+    assert "missing_target_page_2" in topology_sheet["topology_issues"]
+
+    abstained_prediction = {"work_id": "w", "source_page": 1, "abstained": True,
+                            "abstain_reason": "ink_collision_gate", "predictions": []}
+    abstained_sheet = clipped_targets(fold_image, abstained_prediction)
+    assert abstained_sheet["cause"] == forensics_ink_clip.CAUSE_ABSTAINED
+    assert abstained_sheet["abstained"] is True
+
+
+def test_error_decomposition_separates_abstention_switches_from_real_changes(tmp_path):
+    import decompose_part2_errors
+    from PIL import Image, ImageDraw
+
+    truth = {"work_id": "w", "source_page": 1, "class": "2->1", "targets": [
+        {"target_page": 1, "box": [0, 0, 0.6, 1], "cut_rotation": 0, "rotation": 0},
+        {"target_page": 2, "box": [0.6, 0, 1, 1], "cut_rotation": 0, "rotation": 0}]}
+    ground_truth = [{**truth, "source_page": page} for page in (1, 2, 3)]
+    image = Image.new("L", (200, 200), 255)
+    ImageDraw.Draw(image).rectangle((20, 20, 179, 179), outline=0, width=2)
+
+    def row(page, boxes, abstained=False, split_class="2->1", split_axes=None):
+        return {"work_id": "w", "source_page": page, "abstained": abstained, "split_class": split_class,
+                "split_axes": split_axes or {}, "predictions": [] if abstained else [
+                    {"target_page": index + 1, "box": box, "cut_rotation": 0, "rotation": 0}
+                    for index, box in enumerate(boxes)]}
+
+    exact = [[0, 0, 0.6, 1], [0.6, 0, 1, 1]]
+    shifted = [[0, 0, 0.5, 1], [0.5, 0, 1, 1]]
+    baseline_rows = [row(1, exact), row(2, exact), row(3, exact)]
+    candidate_rows = [row(1, exact, abstained=True), row(2, shifted, split_axes={"x": 0.5}),
+                      row(3, exact, split_axes={"x": 0.6})]
+    for name, rows in (("gt", ground_truth), ("baseline", baseline_rows), ("candidate", candidate_rows)):
+        (tmp_path / f"{name}.jsonl").write_text("".join(json.dumps(item) + "\n" for item in rows),
+                                                encoding="utf-8")
+    image_dir = tmp_path / "images"
+    image_dir.mkdir()
+    for page in (1, 2, 3):
+        image.save(image_dir / f"w_p{page:04d}.png")
+
+    pair = decompose_part2_errors.decompose_pair(
+        "f4b_vs_f6", tmp_path / "baseline.jsonl", tmp_path / "candidate.jsonl", ground_truth,
+        analyze_margin_effect.SheetImageLoader(tmp_path, image_dir))
+    assert pair["paired_sheets"] == 3
+    assert pair["abstention_only_clip_switches"]["count"] == 1
+    assert pair["abstention_only_clip_switches"]["sheets"][0]["source_page"] == 1
+    worsened = pair["committed_clip_changes"]["worsened"]
+    assert len(worsened) == 1 and worsened[0]["source_page"] == 2
+    assert worsened[0]["candidate"]["mechanism"] == decompose_part2_errors.MECHANISM_GUTTER
+    assert pair["committed_clip_changes"]["improved"] == []
+    assert pair["committed_clip_changes"]["unchanged"] == 1
+    assert pair["em_sheet"]["c"] == 2 and pair["em_sheet"]["b"] == 0
+    assert pair["baseline"] == "baseline.jsonl"
+    assert "home" not in json.dumps(pair)
+
+    output_json, output_md = tmp_path / "decomposition.json", tmp_path / "decomposition.md"
+    assert decompose_part2_errors.main([
+        "--ground-truth", str(tmp_path / "gt.jsonl"), "--corpus-dir", str(tmp_path),
+        "--image-dir", str(image_dir),
+        "--pair", f"f4b_vs_f6={tmp_path / 'baseline.jsonl'},{tmp_path / 'candidate.jsonl'}",
+        "--output-json", str(output_json), "--output-md", str(output_md)]) == 0
+    report = json.loads(output_json.read_text(encoding="utf-8"))
+    assert report["pairs"][0]["abstention_only_clip_switches"]["count"] == 1
+    assert "nur** wegen `abstained=True`" in output_md.read_text(encoding="utf-8")
+
+
+def test_cropbox_audit_covers_every_sheet_of_one_document(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    from audit_cropbox_invariance import audit_pages, select_all_rows, summarize
+    document = fitz.open()
+    for page_number in range(3):
+        page = document.new_page(width=200, height=100)
+        page.insert_text((20, 30), f"sheet {page_number}")
+    document.save(tmp_path / "in.pdf")
+    document.close()
+    results = audit_pages(tmp_path / "in.pdf", [(1, [0.0, 0.0, 0.5, 1.0]), (2, [0.0, 0.0, 1.0, 1.0]),
+                                                (3, [0.0, 0.0, 0.5, 1.0])])
+    summary = summarize(results)
+    assert summary["audited"] == 3
+    assert summary["content_identical"] == 3 and summary["images_identical"] == 3
+    assert summary["mutations"] == 0 and summary["mediabox_unchanged"] == 3
+    assert summary["cropbox_changed"] == 2
+    assert summary["rotate_changed"] == 0
+    rows = [{"class": "1->1", "work_id": "w", "source_page": page, "targets": []} for page in (3, 1, 1, 2)]
+    assert [row["source_page"] for row in select_all_rows(rows)] == [1, 2, 3]
+
+
+def test_cloud_token_summary_keeps_zero_and_missing_usage_visible(tmp_path):
+    import summarize_cloud_tokens
+    rows = [
+        {"work_id": "w", "source_page": 1, "model": "gemini-4-hydrogen", "provider": "google",
+         "cost_usd": 0.0, "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                                    "input_cost_per_million": 0.0, "output_cost_per_million": 0.0,
+                                    "provider_estimated_cost": None}},
+        {"work_id": "w", "source_page": 2, "model": "gemini-4-hydrogen", "provider": "google",
+         "cost_usd": 0.0},
+        {"work_id": "w", "source_page": 3, "model": "gemini-4-hydrogen", "provider": "google",
+         "cost_usd": 0.25, "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}},
+    ]
+    path = tmp_path / "run.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    summary = summarize_cloud_tokens.summarize_run("f4_gemini4h", path)
+    assert summary["sheets"] == 3 and summary["rows_with_usage"] == 2 and summary["rows_without_usage"] == 1
+    assert summary["prompt_tokens"] == 100 and summary["completion_tokens"] == 20
+    assert summary["rows_with_nonzero_tokens"] == 1
+    assert summary["rows_with_zero_or_missing_tokens"] == 2
+    assert summary["cost_usd"] == pytest.approx(0.25)
+    assert summary["rows_with_nonzero_cost"] == 1 and summary["cost_usd_all_zero"] is False
+    assert "home" not in json.dumps(summary)
+
+    output_json, output_md = tmp_path / "tokens.json", tmp_path / "tokens.md"
+    assert summarize_cloud_tokens.main(["--run", f"f4_gemini4h={path}",
+                                        "--output-json", str(output_json),
+                                        "--output-md", str(output_md)]) == 0
+    report = json.loads(output_json.read_text(encoding="utf-8"))
+    assert report["totals"]["prompt_tokens"] == 100
+    assert "cost_usd = 0" in output_md.read_text(encoding="utf-8")
+
+
+def test_failure_panel_selects_three_verified_cases_and_is_a_300_dpi_png(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    from PIL import Image, ImageDraw
+
+    document = fitz.open()
+    for _page in range(3):
+        document.new_page(width=200, height=300)
+    document.save(tmp_path / "work.pdf")
+    document.close()
+    sha = hashlib.sha256((tmp_path / "work.pdf").read_bytes()).hexdigest()
+    boxes = [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0]]
+    ground_truth = [{"work_id": "work", "source_page": page, "class": "2->1", "quell_pdf_sha256": sha,
+                     "targets": [{"target_page": index + 1, "box": box, "cut_rotation": 0, "rotation": 0}
+                                 for index, box in enumerate(boxes)]} for page in (1, 2, 3)]
+
+    def prediction(page, predicted_boxes, abstained=False, reason="", split_class="2->1", axes=None):
+        return {"work_id": "work", "source_page": page, "abstained": abstained, "quarantined": abstained,
+                "abstain_reason": reason, "split_class": split_class, "split_axes": axes or {},
+                "predictions": [] if abstained else [
+                    {"target_page": index + 1, "box": box, "cut_rotation": 0, "rotation": 0}
+                    for index, box in enumerate(predicted_boxes)]}
+
+    exact = [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0]]
+    shifted = [[0.0, 0.0, 0.4, 1.0], [0.4, 0.0, 1.0, 1.0]]
+    gemini_rows = [prediction(1, shifted, split_class="2->1", axes={"x": 0.4}),
+                   prediction(2, exact, axes={"x": 0.5}),
+                   prediction(3, [], True, "ink_collision_gate", "2->1", {"x": 0.4})]
+    f4b_rows = [prediction(1, exact), prediction(2, exact), prediction(3, exact)]
+    f6_f4b_rows = [prediction(1, exact, axes={"x": 0.5}),
+                   prediction(2, shifted, axes={"x": 0.4}),
+                   prediction(3, exact, axes={"x": 0.5})]
+    for name, rows in (("gt", ground_truth), ("gemini", gemini_rows), ("f4b", f4b_rows),
+                       ("f6f4b", f6_f4b_rows)):
+        (tmp_path / f"{name}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows),
+                                                encoding="utf-8")
+    image_dir = tmp_path / "images"
+    image_dir.mkdir()
+    image = Image.new("L", (200, 300), 255)
+    ImageDraw.Draw(image).rectangle((0, 20, 199, 279), fill=0)
+    for page in (1, 2, 3):
+        image.save(image_dir / f"work_p{page:04d}.png")
+
+    cases = render_comparison_figure.select_failure_cases(ground_truth, gemini_rows, f4b_rows,
+                                                          f6_f4b_rows, tmp_path, image_dir)
+    assert [case["kind"] for case in cases] == ["committed_ink_clip", "regression_vs_f4b",
+                                                "ink_veto_quarantine"]
+    assert cases[0]["metrics"]["key"] == ("work", 1)
+    assert cases[1]["metrics"]["key"] == ("work", 2)
+    assert cases[2]["metrics"]["key"] == ("work", 3)
+    assert cases[2]["veto_boxes"] == [[0.0, 0.0, 0.4, 1.0], [0.4, 0.0, 1.0, 1.0]]
+    assert cases[2]["metrics"]["clipped_dark_pixels"] > 0
+
+    output = tmp_path / "failures.png"
+    assert render_comparison_figure.main([
+        "--mode", "f6_failure_cases", "--ground-truth", str(tmp_path / "gt.jsonl"),
+        "--corpus-dir", str(tmp_path), "--image-dir", str(image_dir),
+        "--f4b-jsonl", str(tmp_path / "f4b.jsonl"), "--f6-gemini-jsonl", str(tmp_path / "gemini.jsonl"),
+        "--f6-f4b-jsonl", str(tmp_path / "f6f4b.jsonl"), "--output-png", str(output)]) == 0
+    with Image.open(output) as result:
+        assert result.format == "PNG"
+        assert result.info["dpi"] == pytest.approx((300, 300), abs=0.1)
+        assert result.size == (4500, 2300)
+
+
+def test_morning_pack_renders_taxonomy_tokens_forensics_and_decomposition(tmp_path):
+    import build_morning_pack
+    assert "F4 — large VLMs" in {entry[0]: entry[1] for entry in build_morning_pack.TAXONOMY_MAPPING}
+    rendered_taxonomy = "\n".join(build_morning_pack.taxonomy_markdown())
+    assert "F6 Hybrid-Kaskade" in rendered_taxonomy
+    tokens = {"totals": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                         "cost_usd": 0.0},
+              "runs": [{"name": "f4_gemini4h", "sheets": 1, "rows_with_usage": 0,
+                        "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+                        "rows_with_nonzero_tokens": 0, "cost_usd": 0.0, "rows_with_nonzero_cost": 0}]}
+    rendered = "\n".join(build_morning_pack.tokens_markdown(tokens))
+    assert "0.000000" in rendered and "Prompt-Tokens **100**" in rendered
+    forensics = {"run": {"name": "f6", "path": "f6.jsonl", "sheets": 1, "clipped_sheets": 1,
+                         "clipped_sheets_committed": 1, "clipped_sheets_abstained": 0,
+                         "by_cause": {"text_collision_at_fold": 1},
+                         "by_cause_committed": {"text_collision_at_fold": 1},
+                         "by_cause_abstained": {},
+                         "sheet_details": [{"work_id": "w", "source_page": 2, "class": "2->1",
+                                            "real_ink_clip": True, "abstained": False,
+                                            "cause": "text_collision_at_fold",
+                                            "axis_deltas": {"x": -0.1}}]}}
+    rendered = "\n".join(build_morning_pack.forensics_markdown(forensics))
+    assert "text_collision_at_fold" in rendered and "x-0.1000" in rendered
+    decomposition = {"pairs": [{"name": "f0_vs_f6", "baseline": "f0.jsonl", "candidate": "f6.jsonl",
+                                "paired_sheets": 105,
+                                "abstention_only_clip_switches": {"count": 2},
+                                "committed_clip_changes": {"worsened": [], "improved": [], "unchanged": 103},
+                                "em_sheet": {"b": 0, "c": 2, "p_exact": 0.5, "lost_by_candidate": [
+                                    {"work_id": "w", "source_page": 4, "class": "2->1",
+                                     "candidate": {"mechanism": "gutter_misgrab", "clip_cause": None,
+                                                   "axis_deltas": {"x": 0.05}}}]}}]}
+    rendered = "\n".join(build_morning_pack.decomposition_markdown(decomposition))
+    assert "b=**0**" in rendered and "c=**2**" in rendered and "gutter_misgrab" in rendered
+    cropbox = {"results": [{"work_id": f"w{index}", "class": "1->1", "source_page": 1,
+                            "content_sha256_equal": True, "image_sha256_equal": True,
+                            "cropbox_changed": False, "writer_mutation_detected": False}
+                           for index in range(25)],
+               "summary": {"audited": 549, "cropbox_changed": 34, "rotate_changed": 0,
+                           "content_identical": 549, "images_identical": 549, "mutations": 0}}
+    rendered = "\n".join(build_morning_pack.cropbox_markdown(cropbox))
+    assert "549" in rendered and "34" in rendered and "ersten 20 von 25 Bögen" in rendered
 
 
 def test_margin_analysis_cli_uses_ruler_free_png_and_writes_reports(tmp_path):

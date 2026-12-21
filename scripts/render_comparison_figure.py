@@ -6,7 +6,10 @@ sheet per topology class. ``--mode f6_gutter_profile`` renders a 300-DPI
 explanation panel for one non-rotated ``2->1`` sheet: the ruler-free 150-DPI
 source scan with the F6 cut line, the rigid 0.50 midpoint and the ground-truth
 cut, plus the one-dimensional Bundsteg profile computed by ``run_f6_cascade``
-directly below, aligned to the same normalized ``x`` range.
+directly below, aligned to the same normalized ``x`` range. ``--mode
+f6_failure_cases`` renders three measured failure cases of the 105-sheet subset:
+a committed sheet with a real ink clip, a committed regression against F4b and
+a sheet whose ink veto is verified to have prevented a clip.
 
 Sheet selection accepts ``CLASS=WORK_ID`` and ``CLASS=WORK_ID:PAGE`` selectors
 (``--works`` or the alias ``--sheets``). Without a pinned page the fallback
@@ -36,8 +39,16 @@ DEFAULT_OUTPUTS = {
     "f4_vs_f4b": Path("reports/2026-12-21_f4_vs_f4b_comparison.png"),
     "f4b_vs_f6": Path("reports/2026-12-21_f6_cascade_examples.png"),
     "f6_gutter_profile": Path("reports/2026-12-21_f6_gutter_profile.png"),
+    "f6_failure_cases": Path("reports/2026-12-21_f6_failure_cases.png"),
 }
 COMPARISON_MODES = ("f4_vs_f4b", "f4b_vs_f6")
+FAILURE_RUN_COLORS = {"F6 from Gemini topology": "#8e44ad", "F6 from F4b topology": "#c2185b"}
+COLORS.update(FAILURE_RUN_COLORS)
+FAILURE_TITLES = {
+    "committed_ink_clip": "1 Committed sheet with real ink clip",
+    "regression_vs_f4b": "2 Committed regression against F4b",
+    "ink_veto_quarantine": "3 Ink veto quarantined sheet",
+}
 GUTTER_CLASS = "2->1"
 RIGID_MIDPOINT = 0.5
 SOURCE_DPI = 150
@@ -582,6 +593,215 @@ def render_figure(examples: Sequence[dict[str, Any]], corpus_dir: Path,
     return canvas
 
 
+def veto_geometry_boxes(split_class: str, split_axes: dict[str, Any]) -> list[list[float]]:
+    """Rebuild the stage-2 partitions that the ink veto discarded for a sheet."""
+    x = float(split_axes.get("x", 0.5))
+    y = float(split_axes.get("y", 0.5))
+    if split_class == "1->1":
+        return [[0.0, 0.0, 1.0, 1.0]]
+    if split_class == "2->1":
+        return [[0.0, 0.0, x, 1.0], [x, 0.0, 1.0, 1.0]]
+    if split_class == "2->1_rot90":
+        return [[0.0, 0.0, 1.0, y], [0.0, y, 1.0, 1.0]]
+    if split_class == "4->1":
+        return [[0.0, 0.0, x, y], [x, 0.0, 1.0, y], [0.0, y, x, 1.0], [x, y, 1.0, 1.0]]
+    return []
+
+
+def _clip_index(ground_truth: Sequence[dict[str, Any]], rows: Sequence[dict[str, Any]],
+                loader: Any) -> dict[tuple[str, int], dict[str, Any]]:
+    """Aggregate the per-sheet real-ink-clip state of one run."""
+    from analyze_margin_effect import analyze_run
+
+    index: dict[tuple[str, int], dict[str, Any]] = {}
+    for detail in analyze_run(ground_truth, rows, loader)["details"]:
+        key = (str(detail["work_id"]), int(detail["source_page"]))
+        entry = index.setdefault(key, {"clip": 0, "clipped_dark_pixels": 0, "details": []})
+        entry["clip"] = max(entry["clip"], int(detail.get("real_ink_clip", 0)))
+        entry["clipped_dark_pixels"] += int(detail.get("clipped_dark_pixels") or 0)
+        entry["details"].append(detail)
+    return index
+
+
+def _best_key(candidates: Sequence[tuple[str, int]],
+              index: dict[tuple[str, int], dict[str, Any]]) -> tuple[str, int]:
+    """Deterministically pick the sheet with the most removed dark pixels."""
+    return min(candidates, key=lambda key: (-int(index[key]["clipped_dark_pixels"]), key[0], key[1]))
+
+
+def _axis_text(split_axes: dict[str, Any]) -> str:
+    if not split_axes:
+        return "split axes: none"
+    return "split axes: " + ", ".join(f"{axis}={float(value):.4f}"
+                                      for axis, value in sorted(split_axes.items()))
+
+
+def select_failure_cases(ground_truth: Sequence[dict[str, Any]], f6_gemini_rows: Sequence[dict[str, Any]],
+                         f4b_rows: Sequence[dict[str, Any]], f6_f4b_rows: Sequence[dict[str, Any]],
+                         corpus_dir: Path, image_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Pick three verified failure cases of the 105-sheet subset.
+
+    Case 1 is a committed sheet with a real ink clip under the Gemini-topology
+    cascade, case 2 a committed sheet where the F4b-topology cascade loses ink
+    that F4b kept, and case 3 a sheet whose ink veto is verified to have
+    prevented a real clip. Every case is selected from measured data; when no
+    candidate exists the selection fails instead of inventing a panel.
+    """
+    from analyze_margin_effect import SheetImageLoader, real_ink_clip
+    from forensics_ink_clip import classify_sheet, topology_issues
+
+    truth_by_key = {_record_key(row): row for row in ground_truth}
+    gemini_by_key = {_record_key(row): row for row in f6_gemini_rows if _record_key(row) in truth_by_key}
+    f4b_by_key = {_record_key(row): row for row in f4b_rows if _record_key(row) in truth_by_key}
+    f6_f4b_by_key = {_record_key(row): row for row in f6_f4b_rows if _record_key(row) in truth_by_key}
+    keys = sorted(set(gemini_by_key) & set(f4b_by_key) & set(f6_f4b_by_key))
+    if not keys:
+        raise ValueError("No source sheet is predicted by all three supplied runs")
+    selected_truth = [truth_by_key[key] for key in keys]
+    loader = SheetImageLoader(corpus_dir, image_dir)
+    loader.ground_truth = {key: truth_by_key[key] for key in keys}
+    gemini_index = _clip_index(selected_truth, [gemini_by_key[key] for key in keys], loader)
+    f4b_index = _clip_index(selected_truth, [f4b_by_key[key] for key in keys], loader)
+    f6_f4b_index = _clip_index(selected_truth, [f6_f4b_by_key[key] for key in keys], loader)
+
+    cases: list[dict[str, Any]] = []
+
+    committed_clip = [key for key in keys
+                      if not bool(gemini_by_key[key].get("abstained")) and gemini_index[key]["clip"] == 1]
+    if not committed_clip:
+        raise ValueError("No committed sheet with a real ink clip under the Gemini-topology cascade")
+    key = _best_key(committed_clip, gemini_index)
+    sheet = classify_sheet(truth_by_key[key], gemini_by_key[key], gemini_index[key]["details"], loader)
+    cases.append({
+        "kind": "committed_ink_clip", "truth": truth_by_key[key],
+        "rows": [("F6 from Gemini topology", gemini_by_key[key])],
+        "veto_boxes": [], "veto_label": None,
+        "captions": [
+            f"committed sheet, {gemini_index[key]['clipped_dark_pixels']} dark pixels removed",
+            f"cause: {sheet['cause']}; topology issues: {', '.join(sheet['topology_issues']) or 'none'}",
+            f"split_class {gemini_by_key[key].get('split_class')}; {_axis_text(sheet['split_axes'])}",
+            f"ink density max {gemini_by_key[key].get('ink_density_max')}",
+        ],
+        "metrics": {"key": key, "clipped_dark_pixels": gemini_index[key]["clipped_dark_pixels"],
+                    "cause": sheet["cause"], "axis_deltas": sheet["axis_deltas"]},
+    })
+
+    regressions = [key for key in keys
+                   if not bool(f4b_by_key[key].get("abstained")) and
+                   not bool(f6_f4b_by_key[key].get("abstained")) and
+                   f4b_index[key]["clip"] == 0 and f6_f4b_index[key]["clip"] == 1]
+    if not regressions:
+        raise ValueError("No committed sheet where the F4b-topology cascade loses ink against F4b")
+    key = _best_key(regressions, f6_f4b_index)
+    sheet = classify_sheet(truth_by_key[key], f6_f4b_by_key[key], f6_f4b_index[key]["details"], loader)
+    issues = topology_issues(truth_by_key[key], f6_f4b_by_key[key])
+    cases.append({
+        "kind": "regression_vs_f4b", "truth": truth_by_key[key],
+        "rows": [("F4b partitioning", f4b_by_key[key]),
+                 ("F6 from F4b topology", f6_f4b_by_key[key])],
+        "veto_boxes": [], "veto_label": None,
+        "captions": [
+            f"committed sheet, F4b clip 0 -> F6 clip 1 "
+            f"({f6_f4b_index[key]['clipped_dark_pixels']} dark pixels removed)",
+            f"cause: {sheet['cause']}; topology issues: {', '.join(issues) or 'none'}",
+            f"split_class {f6_f4b_by_key[key].get('split_class')}; {_axis_text(sheet['split_axes'])}",
+            "mechanism: " + ("stage-1 topology/rotation" if issues else "gutter misgrab"),
+        ],
+        "metrics": {"key": key, "clipped_dark_pixels": f6_f4b_index[key]["clipped_dark_pixels"],
+                    "cause": sheet["cause"], "topology_issues": issues,
+                    "axis_deltas": sheet["axis_deltas"]},
+    })
+
+    veto_candidates = []
+    for label, rows_by_key in (("F6 from Gemini topology", gemini_by_key),
+                               ("F6 from F4b topology", f6_f4b_by_key)):
+        for key in keys:
+            row = rows_by_key[key]
+            if str(row.get("abstain_reason") or "") != "ink_collision_gate":
+                continue
+            boxes = veto_geometry_boxes(str(row.get("split_class") or ""), row.get("split_axes") or {})
+            truth_targets = truth_by_key[key]["targets"]
+            if not boxes or len(boxes) != len(truth_targets):
+                continue
+            removed = 0
+            clipped_targets = 0
+            image = loader(key)
+            for target, box in zip(truth_targets, boxes):
+                clipped, diagnostics = real_ink_clip(image, target["box"], box)
+                clipped_targets += int(clipped)
+                removed += int(diagnostics["clipped_dark_pixels"])
+            if clipped_targets:
+                veto_candidates.append((key, label, row, boxes, removed, clipped_targets))
+    if not veto_candidates:
+        raise ValueError("No quarantined sheet whose ink veto prevented a verified real ink clip")
+    key, label, row, boxes, removed, clipped_targets = min(
+        veto_candidates, key=lambda item: (item[0][0], item[0][1]))
+    cases.append({
+        "kind": "ink_veto_quarantine", "truth": truth_by_key[key],
+        "rows": [], "veto_boxes": boxes, "veto_label": label,
+        "captions": [
+            "abstained=True, quarantined=True, abstain_reason=ink_collision_gate",
+            f"vetoed cut would have removed {removed} dark pixels "
+            f"on {clipped_targets} of {len(boxes)} targets",
+            f"split_class {row.get('split_class')}; {_axis_text(row.get('split_axes') or {})}",
+            f"ink density max {row.get('ink_density_max')} (gate threshold 0.02)",
+        ],
+        "metrics": {"key": key, "clipped_dark_pixels": removed, "clipped_targets": clipped_targets},
+    })
+    return cases
+
+
+def render_failure_panel(cases: Sequence[dict[str, Any]], corpus_dir: Path) -> Image.Image:
+    """Render the three failure cases on ruler-free 300-DPI source scans."""
+    canvas = Image.new("RGB", (4500, 2300), "white")
+    draw = ImageDraw.Draw(canvas)
+    title_font = _font(60, bold=True)
+    panel_font = _font(40, bold=True)
+    body_font = _font(31)
+    caption_font = _font(27)
+    draw.text((75, 34), "F6 failure cases on the 105-sheet subset", fill="#111111", font=title_font)
+    panel_width, panel_gap, left_margin = 1400, 50, 75
+    labels: list[str] = []
+    for index, case in enumerate(cases):
+        truth = case["truth"]
+        x = left_margin + index * (panel_width + panel_gap)
+        draw.text((x, 130), FAILURE_TITLES[str(case["kind"])], fill="#111111", font=panel_font)
+        draw.text((x, 185), str(truth["work_id"]), fill="#111111", font=body_font)
+        draw.text((x, 228), f"class {truth['class']}  |  source sheet {int(truth['source_page'])}",
+                  fill="#444444", font=body_font)
+        source = _render_source(truth, corpus_dir)
+        scale = min((panel_width - 30) / source.width, 1450 / source.height)
+        displayed = (max(1, round(source.width * scale)), max(1, round(source.height * scale)))
+        source = source.resize(displayed, Image.Resampling.LANCZOS)
+        origin = (x + (panel_width - displayed[0]) // 2, 290)
+        canvas.paste(source, origin)
+        draw.rectangle((origin[0], origin[1], origin[0] + displayed[0], origin[1] + displayed[1]),
+                       outline="#777777", width=2)
+        for target in truth["targets"]:
+            _draw_box(draw, target["box"], origin, displayed, COLORS["Ground truth"], 8)
+        for label, row in case["rows"]:
+            labels.append(label)
+            for target in row.get("predictions") or []:
+                _draw_box(draw, target["box"], origin, displayed, COLORS[label], 6, (22, 12))
+        if case.get("veto_boxes"):
+            veto_label = str(case["veto_label"])
+            labels.append(veto_label + " (vetoed)")
+            for box in case["veto_boxes"]:
+                _draw_box(draw, box, origin, displayed, COLORS[veto_label], 6, (10, 8))
+        y = origin[1] + displayed[1] + 34
+        for line in case["captions"]:
+            draw.text((x, y), str(line), fill="#222222", font=caption_font)
+            y += 42
+    legend_y = 2190
+    legend_x = 120
+    for label in ["Ground truth"] + sorted(set(labels)):
+        color = COLORS.get(label.replace(" (vetoed)", ""), "#333333")
+        _dashed_line(draw, (legend_x, legend_y + 20), (legend_x + 115, legend_y + 20), color, 7, (22, 12))
+        draw.text((legend_x + 140, legend_y), label, fill="#111111", font=caption_font)
+        legend_x += 1050
+    return canvas
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=tuple(DEFAULT_OUTPUTS), default="f4_vs_f4b")
@@ -590,6 +810,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--f4-jsonl", type=Path)
     parser.add_argument("--f4b-jsonl", type=Path)
     parser.add_argument("--f6-jsonl", type=Path)
+    parser.add_argument("--f6-gemini-jsonl", type=Path,
+                        help="F6 cascade rows built from the Gemini topology (mode f6_failure_cases)")
+    parser.add_argument("--f6-f4b-jsonl", type=Path,
+                        help="F6 cascade rows built from the F4b topology (mode f6_failure_cases)")
+    parser.add_argument("--image-dir", type=Path,
+                        help="optional ruler-free 150-DPI PNGs named WORK_p0001.png")
     parser.add_argument("--output-png", type=Path)
     parser.add_argument("--works", nargs="+",
                         help="three ordered work IDs or CLASS=WORK_ID[:PAGE] selectors")
@@ -605,6 +831,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--f4-jsonl and --f4b-jsonl are required with --mode f4_vs_f4b")
     if args.mode == "f4b_vs_f6" and (args.f6_jsonl is None or args.f4b_jsonl is None):
         parser.error("--f4b-jsonl and --f6-jsonl are required with --mode f4b_vs_f6")
+    if args.mode == "f6_failure_cases" and (args.f6_gemini_jsonl is None or args.f6_f4b_jsonl is None
+                                            or args.f4b_jsonl is None):
+        parser.error("--f4b-jsonl, --f6-gemini-jsonl and --f6-f4b-jsonl are required with "
+                     "--mode f6_failure_cases")
     ground_truth = read_jsonl(args.ground_truth)
     printed: Callable[[dict[str, Any]], bool] | None = None
     if not args.no_printed_filter:
@@ -618,6 +848,15 @@ def main(argv: list[str] | None = None) -> int:
         examples = select_f6_examples(ground_truth, read_jsonl(args.f4b_jsonl),
                                       read_jsonl(args.f6_jsonl), selectors, printed)
         figure = render_figure(examples, args.corpus_dir, args.mode)
+    elif args.mode == "f6_failure_cases":
+        cases = select_failure_cases(ground_truth, read_jsonl(args.f6_gemini_jsonl),
+                                     read_jsonl(args.f4b_jsonl), read_jsonl(args.f6_f4b_jsonl),
+                                     args.corpus_dir, args.image_dir)
+        figure = render_failure_panel(cases, args.corpus_dir)
+        for case in cases:
+            key = case["metrics"]["key"]
+            print(f"F6_FAILURE_CASE {case['kind']} {key[0]} page={key[1]} "
+                  f"clipped_dark_pixels={case['metrics']['clipped_dark_pixels']}", flush=True)
     else:
         example = select_gutter_sheet(ground_truth, selectors, printed)
         figure, metrics = gutter_panel(example, args.corpus_dir)
