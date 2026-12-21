@@ -164,7 +164,7 @@ def cropbox_markdown(report: dict[str, Any] | None) -> list[str]:
 RUN_HEADER = (
     "| Run | Sheets | Targets | EM split | EM sheet | EM sheet work-bootstrap 95% | BCLR | "
     "Topology EM sheet | Real ink clip targets | Real ink clip sheets | "
-    "Real ink clip targets committed | Real ink clip sheets committed | Abstention rate | "
+    "Real ink clip targets committed (Anzahl) | Real ink clip sheets committed (Anzahl) | Abstention rate | "
     "Committed sheets | EM split committed | EM sheet committed | BCLR committed | p50 s | p95 s | "
     "McNemar baseline | Paired sheets | b | c | McNemar p exact |"
 )

@@ -335,7 +335,7 @@ def markdown_report(report: dict[str, Any]) -> str:
     run = report["run"]
     lines = [
         f"# Forensik Real Ink Clip — {run['name']}", "",
-        f"Erzeugt: `{report['created_utc']}`; Quelle: `{run['path'].name}`.", "",
+        f"Erzeugt: `{report['created_utc']}`; Quelle: `{Path(str(run['path'])).name}`.", "",
         "Klassifikation der entfernten dunklen Pixel nach dem nächstgelegenen Merkmal: "
         "Falzlinie (aus benachbarten Boxen abgeleitet) oder äußere Ground-Truth-Kante. "
         f"Falzanteil ≥ {FOLD_SHARE_MIN:.2f} ⇒ Textkollision an der Falz; sonst entscheidet "

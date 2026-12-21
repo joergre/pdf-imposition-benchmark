@@ -752,7 +752,11 @@ def select_failure_cases(ground_truth: Sequence[dict[str, Any]], f6_gemini_rows:
 
 
 def render_failure_panel(cases: Sequence[dict[str, Any]], corpus_dir: Path) -> Image.Image:
-    """Render the three failure cases on ruler-free 300-DPI source scans."""
+    """Render the three failure cases on ruler-free 300-DPI source scans.
+
+    Each scan is scaled to the same panel height so its caption always fits,
+    independent of the source sheet's aspect ratio.
+    """
     canvas = Image.new("RGB", (4500, 2300), "white")
     draw = ImageDraw.Draw(canvas)
     title_font = _font(60, bold=True)
@@ -761,6 +765,8 @@ def render_failure_panel(cases: Sequence[dict[str, Any]], corpus_dir: Path) -> I
     caption_font = _font(27)
     draw.text((75, 34), "F6 failure cases on the 105-sheet subset", fill="#111111", font=title_font)
     panel_width, panel_gap, left_margin = 1400, 50, 75
+    caption_top = 1840
+    scan_height = caption_top - 290 - 30
     labels: list[str] = []
     for index, case in enumerate(cases):
         truth = case["truth"]
@@ -770,7 +776,7 @@ def render_failure_panel(cases: Sequence[dict[str, Any]], corpus_dir: Path) -> I
         draw.text((x, 228), f"class {truth['class']}  |  source sheet {int(truth['source_page'])}",
                   fill="#444444", font=body_font)
         source = _render_source(truth, corpus_dir)
-        scale = min((panel_width - 30) / source.width, 1450 / source.height)
+        scale = min((panel_width - 30) / source.width, scan_height / source.height)
         displayed = (max(1, round(source.width * scale)), max(1, round(source.height * scale)))
         source = source.resize(displayed, Image.Resampling.LANCZOS)
         origin = (x + (panel_width - displayed[0]) // 2, 290)
@@ -788,7 +794,7 @@ def render_failure_panel(cases: Sequence[dict[str, Any]], corpus_dir: Path) -> I
             labels.append(veto_label + " (vetoed)")
             for box in case["veto_boxes"]:
                 _draw_box(draw, box, origin, displayed, COLORS[veto_label], 6, (10, 8))
-        y = origin[1] + displayed[1] + 34
+        y = caption_top
         for line in case["captions"]:
             draw.text((x, y), str(line), fill="#222222", font=caption_font)
             y += 42
