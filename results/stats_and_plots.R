@@ -59,7 +59,7 @@ if (length(runs) >= 2) for (a in 1:(length(runs)-1)) for (b in (a+1):length(runs
   if ("sheet_verified_pass" %in% names(xa)) {
     b_n <- sum(xa$sheet_verified_pass == 1 & xb$sheet_verified_pass == 0, na.rm = TRUE)
     c_n <- sum(xa$sheet_verified_pass == 0 & xb$sheet_verified_pass == 1, na.rm = TRUE)
-    p_mc <- binom.test(min(b_n, c_n), b_n + c_n, p = 0.5)$p.value
+    p_mc <- if (b_n + c_n == 0) 1.0 else binom.test(min(b_n, c_n), b_n + c_n, p = 0.5)$p.value
     wd <- tapply(xa$sheet_verified_pass - xb$sheet_verified_pass, xa$werk_id, mean, na.rm = TRUE)
     obs <- abs(mean(wd, na.rm = TRUE)); perm <- replicate(PERMS, abs(mean(sample(wd, length(wd)) * sample(c(-1,1), length(wd), replace = TRUE), na.rm = TRUE)))
     p_perm <- (1 + sum(perm >= obs, na.rm = TRUE)) / (1 + PERMS)
@@ -84,7 +84,16 @@ write_latex <- function(df, path, caption) {
 write_md(overall, file.path(output_dir, "tables", "bootstrap_overall.md")); write_latex(overall, file.path(output_dir, "tables", "bootstrap_overall.tex"), "Cluster bootstrap (B=10000, seed 20261222), overall.")
 write_md(by_class, file.path(output_dir, "tables", "bootstrap_by_class.md")); write_latex(by_class, file.path(output_dir, "tables", "bootstrap_by_class.tex"), "Cluster bootstrap by class.")
 write_md(pairs, file.path(output_dir, "tables", "pairwise_tests.md")); write_latex(pairs, file.path(output_dir, "tables", "pairwise_tests.tex"), "Pairwise tests, Holm-Bonferroni adjusted.")
-write_json(list(overall=overall, by_class=by_class, pairs=pairs, B=B, seed=20261222, lang=lang, n_sheets=nrow(rows)), file.path(output_dir, "stats.json"), auto_unbox=TRUE, pretty=TRUE, digits=NA)
+# Oracle ablations (e.g. f1_unpaper_oracle_ablation) are recorded, not hidden:
+# read any summary_*.json next to the per-sheet files and flag run_ids.
+oracle_ablations <- character()
+for (sf in list.files(input_dir, pattern = "^summary_.*\\.json$", full.names = TRUE)) {
+  tryCatch({ s <- fromJSON(sf, simplifyVector = FALSE)
+             if (isTRUE(s$is_oracle_ablation) && !is.null(s$run_id)) oracle_ablations <- c(oracle_ablations, s$run_id) },
+           error = function(e) NULL)
+}
+oracle_ablations <- sort(unique(oracle_ablations))
+write_json(list(overall=overall, by_class=by_class, pairs=pairs, B=B, seed=20261222, lang=lang, n_sheets=nrow(rows), oracle_ablations=oracle_ablations), file.path(output_dir, "stats.json"), auto_unbox=TRUE, pretty=TRUE, digits=NA)
 # Plots
 save_plot <- function(p, name) { svglite(file.path(output_dir, paste0(name, ".svg")), width=8, height=5); print(p); dev.off(); ggsave(file.path(output_dir, paste0(name, ".png")), p, width=8, height=5, dpi=300) }
 if ("class" %in% names(rows) && "sheet_verified_pass" %in% names(rows)) {
@@ -97,8 +106,13 @@ if (all(c("ink_inclusion_recall_mean","bclr_vs_gt_ocr_mean") %in% names(rows))) 
   p3 <- ggplot(rows, aes(x=ink_inclusion_recall_mean, y=bclr_vs_gt_ocr_mean, colour=class)) + geom_point(alpha=0.6) + labs(x=L$iir, y="BCLR vs GT OCR") + theme_minimal()
 } else p3 <- ggplot() + annotate("text", x=0.5, y=0.5, label="no ink data") + theme_minimal()
 save_plot(p3, "fig3_asymmetric_crop_safety")
-if (all(c("latency_ms","cost_usd","sheet_verified_pass") %in% names(rows))) {
+# fig4: guard constant cost (all F0/F1 runs have cost_usd == 0) so the
+# figure is still produced instead of an empty/degenerate plot.
+if (all(c("latency_ms","cost_usd","sheet_verified_pass") %in% names(rows)) &&
+    length(unique(rows$cost_usd[!is.na(rows$cost_usd)])) > 1) {
   p4 <- ggplot(rows, aes(x=latency_ms, y=cost_usd, colour=sheet_verified_pass)) + geom_point(alpha=0.6) + labs(x=L$lat, y=L$cost) + theme_minimal()
+} else if (all(c("latency_ms","sheet_verified_pass") %in% names(rows))) {
+  p4 <- ggplot(rows, aes(x=latency_ms, y=sheet_verified_pass)) + geom_point(alpha=0.4) + labs(x=L$lat, y=L$pass) + theme_minimal()
 } else p4 <- ggplot() + annotate("text", x=0.5, y=0.5, label="no cost/latency data") + theme_minimal()
 save_plot(p4, "fig4_pareto_cost_latency")
 cat("STATS_OK sheets=", nrow(rows), " files=", paste(basename(list.files(output_dir, recursive=TRUE)), collapse=","), "\n", sep="")

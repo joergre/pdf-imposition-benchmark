@@ -1,0 +1,82 @@
+\begin{table}[htbp]
+\centering
+\caption{Pairwise tests, Holm-Bonferroni adjusted.}
+\begin{tabular}{
+lllllll
+}
+\toprule
+\textbf{ run_a} & \textbf{run_b} & \textbf{test} & \textbf{b} & \textbf{c} & \textbf{p_raw} & \textbf{p_holm } \\ \midrule
+f0_historical_legacy & f0_identity_1up & mcnemar_exact &  10 &   3 & 9.228516e-02 & 1.000000e+00 \\
+f0_historical_legacy & f0_identity_1up & cluster_permutation & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_historical_legacy & f0_naive_5050 & mcnemar_exact &  36 &   0 & 2.910383e-11 & 3.783498e-10 \\
+f0_historical_legacy & f0_naive_5050 & cluster_permutation & NA & NA & 5.006499e-01 & 1.000000e+00 \\
+f0_historical_legacy & f0_naive_5050 & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_historical_legacy & f1_opencv_proj & mcnemar_exact &  46 &   0 & 2.842171e-14 & 4.831691e-13 \\
+f0_historical_legacy & f1_opencv_proj & cluster_permutation & NA & NA & 2.498750e-01 & 1.000000e+00 \\
+f0_historical_legacy & f1_opencv_proj & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_historical_legacy & f1_pdfcropmargins & mcnemar_exact &  11 &   3 & 5.737305e-02 & 6.884766e-01 \\
+f0_historical_legacy & f1_pdfcropmargins & cluster_permutation & NA & NA & 4.920508e-01 & 1.000000e+00 \\
+f0_historical_legacy & f1_unpaper_blind & mcnemar_exact &   0 &   0 & 1.000000e+00 & 1.000000e+00 \\
+f0_historical_legacy & f1_unpaper_blind & cluster_permutation & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_historical_legacy & f1_unpaper_blind & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_historical_legacy & f1_unpaper_oracle_ablation & mcnemar_exact &   0 &   0 & 1.000000e+00 & 1.000000e+00 \\
+f0_historical_legacy & f1_unpaper_oracle_ablation & cluster_permutation & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_historical_legacy & f1_unpaper_oracle_ablation & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_historical_legacy & f1_unpaper_osd & mcnemar_exact &   0 &   0 & 1.000000e+00 & 1.000000e+00 \\
+f0_historical_legacy & f1_unpaper_osd & cluster_permutation & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_historical_legacy & f1_unpaper_osd & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_identity_1up & f0_naive_5050 & mcnemar_exact & 336 &  22 & 2.571318e-73 & 6.942559e-72 \\
+f0_identity_1up & f0_naive_5050 & cluster_permutation & NA & NA & 1.999800e-04 & 4.599540e-03 \\
+f0_identity_1up & f1_opencv_proj & mcnemar_exact & 326 &   4 & 4.491384e-91 & 1.257587e-89 \\
+f0_identity_1up & f1_opencv_proj & cluster_permutation & NA & NA & 1.999800e-04 & 4.599540e-03 \\
+f0_identity_1up & f1_pdfcropmargins & mcnemar_exact &  71 &   0 & 8.470329e-22 & 1.524659e-20 \\
+f0_identity_1up & f1_pdfcropmargins & cluster_permutation & NA & NA & 2.889711e-02 & 5.201480e-01 \\
+f0_identity_1up & f1_unpaper_blind & mcnemar_exact &  99 &  21 & 2.661783e-13 & 4.258854e-12 \\
+f0_identity_1up & f1_unpaper_blind & cluster_permutation & NA & NA & 8.017198e-01 & 1.000000e+00 \\
+f0_identity_1up & f1_unpaper_oracle_ablation & mcnemar_exact &  99 &  21 & 2.661783e-13 & 4.258854e-12 \\
+f0_identity_1up & f1_unpaper_oracle_ablation & cluster_permutation & NA & NA & 8.014199e-01 & 1.000000e+00 \\
+f0_identity_1up & f1_unpaper_osd & mcnemar_exact &  99 &  21 & 2.661783e-13 & 4.258854e-12 \\
+f0_identity_1up & f1_unpaper_osd & cluster_permutation & NA & NA & 7.997200e-01 & 1.000000e+00 \\
+f0_naive_5050 & f1_opencv_proj & mcnemar_exact &  18 &  10 & 1.849333e-01 & 1.000000e+00 \\
+f0_naive_5050 & f1_opencv_proj & cluster_permutation & NA & NA & 8.548145e-01 & 1.000000e+00 \\
+f0_naive_5050 & f1_opencv_proj & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_naive_5050 & f1_pdfcropmargins & mcnemar_exact &  22 & 265 & 4.043448e-54 & 7.682551e-53 \\
+f0_naive_5050 & f1_pdfcropmargins & cluster_permutation & NA & NA & 2.199780e-03 & 4.179582e-02 \\
+f0_naive_5050 & f1_unpaper_blind & mcnemar_exact &   1 & 237 & 1.082154e-69 & 2.705384e-68 \\
+f0_naive_5050 & f1_unpaper_blind & cluster_permutation & NA & NA & 3.999600e-04 & 7.999200e-03 \\
+f0_naive_5050 & f1_unpaper_blind & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_naive_5050 & f1_unpaper_oracle_ablation & mcnemar_exact &   1 & 237 & 1.082154e-69 & 2.705384e-68 \\
+f0_naive_5050 & f1_unpaper_oracle_ablation & cluster_permutation & NA & NA & 9.999000e-05 & 2.799720e-03 \\
+f0_naive_5050 & f1_unpaper_oracle_ablation & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f0_naive_5050 & f1_unpaper_osd & mcnemar_exact &   1 & 237 & 1.082154e-69 & 2.705384e-68 \\
+f0_naive_5050 & f1_unpaper_osd & cluster_permutation & NA & NA & 1.999800e-04 & 4.599540e-03 \\
+f0_naive_5050 & f1_unpaper_osd & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f1_opencv_proj & f1_pdfcropmargins & mcnemar_exact &   4 & 255 & 4.017486e-70 & 1.044546e-68 \\
+f1_opencv_proj & f1_pdfcropmargins & cluster_permutation & NA & NA & 9.999000e-05 & 2.799720e-03 \\
+f1_opencv_proj & f1_unpaper_blind & mcnemar_exact &   4 & 248 & 4.607631e-68 & 1.013679e-66 \\
+f1_opencv_proj & f1_unpaper_blind & cluster_permutation & NA & NA & 9.999000e-05 & 2.799720e-03 \\
+f1_opencv_proj & f1_unpaper_blind & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f1_opencv_proj & f1_unpaper_oracle_ablation & mcnemar_exact &   4 & 248 & 4.607631e-68 & 1.013679e-66 \\
+f1_opencv_proj & f1_unpaper_oracle_ablation & cluster_permutation & NA & NA & 9.999000e-05 & 2.799720e-03 \\
+f1_opencv_proj & f1_unpaper_oracle_ablation & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f1_opencv_proj & f1_unpaper_osd & mcnemar_exact &   4 & 248 & 4.607631e-68 & 1.013679e-66 \\
+f1_opencv_proj & f1_unpaper_osd & cluster_permutation & NA & NA & 9.999000e-05 & 2.799720e-03 \\
+f1_opencv_proj & f1_unpaper_osd & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f1_pdfcropmargins & f1_unpaper_blind & mcnemar_exact &  95 &  88 & 6.574989e-01 & 1.000000e+00 \\
+f1_pdfcropmargins & f1_unpaper_blind & cluster_permutation & NA & NA & 4.959504e-01 & 1.000000e+00 \\
+f1_pdfcropmargins & f1_unpaper_oracle_ablation & mcnemar_exact &  95 &  88 & 6.574989e-01 & 1.000000e+00 \\
+f1_pdfcropmargins & f1_unpaper_oracle_ablation & cluster_permutation & NA & NA & 4.956504e-01 & 1.000000e+00 \\
+f1_pdfcropmargins & f1_unpaper_osd & mcnemar_exact &  95 &  88 & 6.574989e-01 & 1.000000e+00 \\
+f1_pdfcropmargins & f1_unpaper_osd & cluster_permutation & NA & NA & 4.917508e-01 & 1.000000e+00 \\
+f1_unpaper_blind & f1_unpaper_oracle_ablation & mcnemar_exact &   0 &   0 & 1.000000e+00 & 1.000000e+00 \\
+f1_unpaper_blind & f1_unpaper_oracle_ablation & cluster_permutation & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f1_unpaper_blind & f1_unpaper_oracle_ablation & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f1_unpaper_blind & f1_unpaper_osd & mcnemar_exact &   0 &   0 & 1.000000e+00 & 1.000000e+00 \\
+f1_unpaper_blind & f1_unpaper_osd & cluster_permutation & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f1_unpaper_blind & f1_unpaper_osd & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f1_unpaper_oracle_ablation & f1_unpaper_osd & mcnemar_exact &   0 &   0 & 1.000000e+00 & 1.000000e+00 \\
+f1_unpaper_oracle_ablation & f1_unpaper_osd & cluster_permutation & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+f1_unpaper_oracle_ablation & f1_unpaper_osd & paired_wilcoxon_kendall_tau & NA & NA & 1.000000e+00 & 1.000000e+00 \\
+\bottomrule
+\end{tabular}
+\end{table}

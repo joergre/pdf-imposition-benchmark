@@ -1,0 +1,8 @@
+{
+  "cost_usd": 0.0,
+  "family": "F1",
+  "is_oracle_ablation": false,
+  "mean_latency_ms": 313.745,
+  "run_id": "f1_opencv_proj",
+  "sheets": 392
+}

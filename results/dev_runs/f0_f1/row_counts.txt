@@ -1,0 +1,9 @@
+     49 results/dev_runs/f0_f1/predictions_f0_historical_legacy.jsonl
+    392 results/dev_runs/f0_f1/predictions_f0_identity_1up.jsonl
+    392 results/dev_runs/f0_f1/predictions_f0_naive_5050.jsonl
+    392 results/dev_runs/f0_f1/predictions_f1_opencv_proj.jsonl
+    392 results/dev_runs/f0_f1/predictions_f1_pdfcropmargins.jsonl
+    392 results/dev_runs/f0_f1/predictions_f1_unpaper_blind.jsonl
+    392 results/dev_runs/f0_f1/predictions_f1_unpaper_oracle_ablation.jsonl
+    392 results/dev_runs/f0_f1/predictions_f1_unpaper_osd.jsonl
+   2793 total

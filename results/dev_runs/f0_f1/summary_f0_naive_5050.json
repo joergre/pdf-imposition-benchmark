@@ -1,0 +1,8 @@
+{
+  "cost_usd": 0.0,
+  "family": "F0",
+  "is_oracle_ablation": false,
+  "mean_latency_ms": 7.323,
+  "run_id": "f0_naive_5050",
+  "sheets": 392
+}

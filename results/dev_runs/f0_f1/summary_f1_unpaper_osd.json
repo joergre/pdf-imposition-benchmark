@@ -1,0 +1,8 @@
+{
+  "cost_usd": 0.0,
+  "family": "F1",
+  "is_oracle_ablation": false,
+  "mean_latency_ms": 1663.552,
+  "run_id": "f1_unpaper_osd",
+  "sheets": 392
+}

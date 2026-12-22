@@ -192,3 +192,50 @@
 - Backups (ignored): `PROTOCOL.md.bak-2026-12-22`,
   `logs/LAB_LOG.md.bak-2026-12-22`. Untracked `reports/2026-12-21_*`
   files were not touched.
+
+## 2026-12-22 — Teil A: Oracle- und GT-OCR-Cache-Verifikation (ocr-worker, dev)
+
+- Cache `data/gt_ocr_cache_dev/` auf dem ocr-worker: `cache.jsonl` mit
+  **461 Zeilen** (461 Zielseiten), `manifest.json`: `entries: 461`,
+  `with_corpus_pdf: 461`, `with_md: 148`, `dpi: 300`, `lang: deu`, `psm: 6`;
+  keine fehlenden Einträge. Die Angabe „461 Einträge" beschreibt die Zeilen
+  der `cache.jsonl`, nicht 461 Dateien (im Verzeichnis liegen nur
+  `cache.jsonl` und `manifest.json`).
+- Bereits gelaufener voller Dev-Oracle-Lauf
+  (`/tmp/summary_oracle_dev_full.json`, `/tmp/per_sheet_oracle_dev_full.jsonl`
+  auf dem ocr-worker): `sheets: 392`, `missing_sheets: 0`,
+  `em_split: 1.0`, `em_order_rate: 1.0`, `kendall_tau_mean: 1.0`,
+  `bclr_vs_gt_ocr_mean: 0.0`, `sheet_verified_pass_rate: 1.0`,
+  `abstention_rate: 0.0`, `overcrop_rate_sheets: 0.0`,
+  `false_split_rate_sheets: 0.0`, `ocr_mode: full`, `ocr_status: available`;
+  `bclr_vs_md_mean: 0.021739130434782608` (nur für die 148 Zielseiten mit
+  Markdown-Referenz; pro Klasse 0.0 bzw. `bclr_vs_md` nicht in den
+  Klassen-Zusammenfassungen ausgewiesen).
+- Werk-Klassenverteilung im Dev-GT (392 Bögen): `1->1` 236, `2->1` 122,
+  `2->1 (90°)` 26, `4->1` 8; 22 Werke. `ground_truth_holdout.jsonl` wurde in
+  dieser Phase nicht angefasst.
+- `tmp-alter-schnitt-*` liegt nur für **3** der 22 Dev-Werke vor (49 Bögen:
+  29 + 7 + 13), nicht für alle 22. `f0_historical_legacy` wird daher als
+  separate Teilmengen-Auswertung geführt (49 Bögen), nicht als 392er-Vollrun.
+
+## 2026-12-22 — Teil B/C: F0/F1-Harnesses, Dev-Läufe, Verifikation, R-Statistik
+
+- Harnesses: `harnesses/f0_naive/run_f0.py` (identity, naive_5050,
+  historical_legacy als 49-Bogen-Teilmenge), `harnesses/f1_classical/run_f1.py`
+  (pdfcropmargins 2.2.1, unpaper 7.0.0 blind/OSD/oracle_ablation,
+  opencv_proj), gemeinsames Schema in `harnesses/common.py`
+  (0-basiert, cost 0.0, tokens 0). Tests
+  `tests/test_harnesses_f0_f1.py`: **6 passed** auf dem ocr-worker.
+- Vollruns auf dem ocr-worker: alle F0/F1-Methoden 392 Bögen
+  (Legacy 49). Verifikation `--ocr-mode full` (`OMP_THREAD_LIMIT=1`),
+  alle 8 ohne Fehler. Pass-Raten: identity 0.8571, naive_5050 0.0561,
+  legacy 0.1173 (auf 392 GT-Bögen, 343 fehlend), pdfcropmargins 0.6760,
+  unpaper blind/OSD/oracle_ablation je 0.6582, opencv_proj 0.0357.
+  Klassen-Details: `reports/2026-12-22_dev_f0_f1_baseline.md`.
+- `results/stats_and_plots.R`: fig4-Guard bei konstantem cost_usd==0,
+  McNemar-Guard bei b+c==0, `is_oracle_ablation` aus `summary_*.json`
+  in `stats.json` übernommen. Lauf: `STATS_OK sheets=3136`, fig1–fig4
+  (SVG+PNG) + Tabellen erzeugt. Oracle-Ablation ändert gegenüber
+  blind/OSD das Gesamtergebnis nicht (pass 0.6582).
+- `ground_truth_holdout.jsonl` nicht angefasst. Ungetrackte
+  `reports/2026-12-21_*` nicht berührt. Release: Tag `v0.4-dev-f0-f1`.
