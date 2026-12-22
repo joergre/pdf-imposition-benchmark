@@ -167,3 +167,28 @@
 - Public-link coverage: 32/35 gate works have a manifest-provided `lerndorf.univie.ac.at` URL; the remaining three are explicitly marked as missing, never guessed.
 - Verification: `python3 scripts/check_repo_hygiene.py` returned `REPO HYGIENE: OK (45 files, 0 violations)` before this log entry; the final check is rerun after the append.
 - Backup: `logs/LAB_LOG.md.bak-2026-12-20-test-pdf-stack` (ignored local backup, SHA-256 matched the pre-edit log).
+
+## 2026-12-22 — verifier v0.3 and R statistics (ocr-worker smoke test)
+
+- Implemented `verifier/verify_pdf_split.py`, `verifier/build_gt_ocr_cache.py`,
+  `verifier/install_root_gate.sh`, `verifier/README.md`, `results/stats_and_plots.R`
+  and `tests/test_verify_pdf_split.py` (15 tests) exactly per the v0.3
+  specification in the task (0-based `source_page_idx`; ink geometry at
+  150 DPI; OCR BCLR at 300 DPI via CropBox + `set_rotation`).
+- Tests on the ocr-worker: `15 passed in 0.35s`. The root gate was only
+  syntax-checked (`bash -n`) and run without sudo as a prerequisite
+  check; it makes no system changes.
+- Smoke test on the ocr-worker, stratified dev subset (2 sheets per
+  class, 8 sheets, 15 GT cuts), outputs only in worker `/tmp`, not in
+  the repository: GT OCR cache built in 8.41 s with `--jobs 2`
+  (parallel tesseract at `--jobs 8` timed out after 120 s).
+  Oracle-identity: `sheet_verified_pass_rate 1.0`, `em_split 1.0`,
+  `bclr_vs_gt_ocr_mean 0.0`. Naive 50/50 dummy:
+  `sheet_verified_pass_rate 0.0`, `em_split 0.0`,
+  `bclr_vs_gt_ocr_mean 0.0625`, `overcrop_rate_sheets 0.75`.
+  R statistics (`--lang de`) generated all 4 figures in SVG and PNG
+  (2400x1500) plus Markdown/booktabs tables; pairwise McNemar
+  (oracle vs naive) p = 0.0078125, cluster permutation p = 0.129987.
+- Backups (ignored): `PROTOCOL.md.bak-2026-12-22`,
+  `logs/LAB_LOG.md.bak-2026-12-22`. Untracked `reports/2026-12-21_*`
+  files were not touched.

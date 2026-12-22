@@ -102,3 +102,36 @@ For each source sheet $s$, let $G_s$ be the set of ground-truth `target_page` id
 - **`Topology EM` (`topology_em_sheet`):** fraction of source sheets with exact `target_page` cardinality/set match ($P_s = G_s$, no duplicates) **and** exact `cut_rotation` and `rotation` (mod 360) for all target pages, independent of bounding-box IoU. This separates layout-topology recognition from margin-trimming effects.
 - **`Real Ink Clip Rate` (`real_ink_clip_rate_targets`, `real_ink_clip_rate_sheets`):** empirical counter-check to geometric `BCLR` on ruler-free 150-DPI grayscale source renders. A target is counted as clipped only if the geometric difference region $t \setminus p$ contains genuine dark foreground pixels (`gray < 180` with at least `15` pixels and `>= 0.2%` of the dark pixels inside $t$, or when a ground-truth target is missing).
 - **All vs. committed reporting:** runs with abstention or quarantine (e.g., F5 consensus or F6 ink-collision gate) report `(a)` `abstention_rate` / `quarantine_rate`, `(b)` `EM_split`, `EM_sheet`, and `BCLR` across **all** evaluated sheets, and `(c)` `EM_split_committed`, `EM_sheet_committed`, and `BCLR_committed` restricted to non-abstained, non-quarantined sheets (`committed_sheets`).
+
+## Formal verifier metrics & R statistics (v0.3)
+
+`verifier/verify_pdf_split.py` is the formal verifier (see
+`verifier/README.md` for the strict prediction schema;
+`source_page_idx` is 0-based, GT `source_page` is 1-based).
+Matching is bipartite on IoU with threshold 0.25, excluding
+`is_blank_target` entries. `em_split` per cut requires
+`K_pred == K_gt`, IoU >= 0.50 and exact `rotation_deg` (mod 360);
+`kendall_tau` and `em_order` (only for `K_gt >= 2`) measure reading
+order. Ink-aware asymmetric geometry uses a 150-DPI grayscale render,
+Otsu thresholding, 2x2 opening, a 1.5 % edge margin and an inner
+90 % core fallback below 50 ink pixels, yielding
+`ink_inclusion_recall`, `overcrop_flag` (IIR < 0.995),
+`neighbor_bleed_rate` and `false_split_flag`. OCR BCLR crops
+losslessly via PyMuPDF CropBox + `set_rotation`, renders at
+300 DPI and OCRs with `tesseract -l deu --psm 6`; `bclr_vs_gt_ocr`
+(primary, vs. the deterministic cache from
+`verifier/build_gt_ocr_cache.py`) and `bclr_vs_md` (secondary)
+are Levenshtein-deletion rates over the first 5 and last 5
+non-whitespace characters of each reference line. `--ocr-mode`
+`auto|full|off` gates OCR availability. `sheet_verified_pass`
+requires all `em_split`, no overcrop/false-split flags and
+`bclr_vs_gt_ocr == 0` where computed. Reports carry SHA-256
+hashes of ground truth, predictions and the verifier itself.
+
+`results/stats_and_plots.R` reads `per_sheet_*.jsonl` /
+`summary_*.json` and reports stratified cluster bootstrap on
+`werk_id` (B = 10000, seed 20261222; micro and macro estimators,
+95 % percentile CIs overall and per class), exact McNemar,
+cluster permutation (10,000) and paired Wilcoxon tests with
+Holm-Bonferroni adjustment, four ggplot2 figures (SVG + PNG
+300 DPI, `--lang de|en`) and Markdown/booktabs tables.
